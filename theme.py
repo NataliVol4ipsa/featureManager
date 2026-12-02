@@ -246,6 +246,32 @@ def pop_history_window_open():
     return geometry
 
 
+_MCP_FLAG_PATH = os.path.join(_DATA_DIR, "mcp_window.flag")
+
+
+def save_mcp_window_open(is_open, geometry=""):
+    """Save MCP reopen state; report write failures to the restart caller."""
+    if is_open:
+        with open(_MCP_FLAG_PATH, "w", encoding="utf-8") as handle:
+            handle.write(geometry)
+    else:
+        try:
+            os.remove(_MCP_FLAG_PATH)
+        except FileNotFoundError:
+            pass
+
+
+def pop_mcp_window_open():
+    """Consume the MCP geometry saved for an app or theme restart."""
+    try:
+        with open(_MCP_FLAG_PATH, "r", encoding="utf-8") as handle:
+            geometry = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    os.remove(_MCP_FLAG_PATH)
+    return geometry
+
+
 # Transient snapshot of the main window geometry ("WxH+X+Y"), written just
 # before a relaunch and consumed (then deleted) on the next startup so the
 # restarted app reappears at the same position/size instead of a random spot.
@@ -674,6 +700,7 @@ def enable_dark_titlebar(window, dark=None, accent=None):
         "red": "#503436" if dark else "#ead4d3",
         "green": "#2e4739" if dark else "#d4e5d8",
         "yellow": "#4b432c" if dark else "#ece3c8",
+        "purple": "#443453" if dark else "#e5d7ef",
     }
     _set_titlebar(window, dark, caption_color=colors.get(accent))
 

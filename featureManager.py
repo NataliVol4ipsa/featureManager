@@ -37,6 +37,8 @@ import pipeline_history
 import pr_status
 import stale_items
 import theme
+from mcp_service import McpService
+from mcp_window import McpWindow
 from data_sources import settings as source_settings
 from data_sources.dialog import edit_data_sources, install_notifications
 
@@ -136,6 +138,13 @@ def main():
                           background=theme.BG_PANEL, foreground=theme.FG)
     tools_item.pack(side="left")
 
+    mcp_item = tk.Label(menubar, text="MCP", padx=10, pady=3,
+                        background=theme.BG_PANEL, foreground=theme.FG)
+    mcp_item.pack(side="left")
+    Tooltip(mcp_item, "View live MCP requests and permanently saved audit history.")
+    mcp_service = McpService()
+    mcp_service.start()
+
     # Text button on the far right that re-execs the process (picks up code
     # changes). Packed into the existing menu bar so nothing else shifts.
     restart_item = tk.Label(menubar, text="Restart", padx=10, pady=3,
@@ -168,9 +177,26 @@ def main():
         theme.save_history_window_open(
             history_open, history_win.geometry() if history_open else ""
         )
+        mcp_win = getattr(app, "_mcp_window", None)
+        mcp_open = bool(mcp_win is not None and mcp_win.winfo_exists())
+        try:
+            theme.save_mcp_window_open(
+                mcp_open, mcp_win.geometry() if mcp_open else "",
+            )
+        except OSError as error:
+            messagebox.showerror(
+                "Restart canceled", f"Could not save the MCP window:\n{error}",
+                parent=root,
+            )
+            return
         # Pick up a PAT set via setx after this process started (execv keeps the
         # current environment, so re-read the persisted value first).
         _reload_persisted_pat()
+        try:
+            mcp_service.stop()
+        except RuntimeError as error:
+            messagebox.showerror("Restart canceled", str(error), parent=root)
+            return
         os.execv(sys.executable, [sys.executable, *sys.argv])
 
     def _toggle_theme():
@@ -443,6 +469,23 @@ def main():
         "<Leave>", lambda _e: tools_item.config(background=theme.BG_PANEL)
     )
 
+    def _open_mcp(_event=None, geometry=None):
+        existing = getattr(app, "_mcp_window", None)
+        if existing is not None and existing.winfo_exists():
+            win = existing
+        else:
+            win = McpWindow(root, mcp_service)
+            app._mcp_window = win
+        if geometry:
+            win.geometry(geometry)
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+
+    mcp_item.bind("<Button-1>", _open_mcp)
+    mcp_item.bind("<Enter>", lambda _e: mcp_item.config(background=theme.BG_RAISED), add="+")
+    mcp_item.bind("<Leave>", lambda _e: mcp_item.config(background=theme.BG_PANEL), add="+")
+
     restart_item.bind("<Button-1>", lambda _e: _relaunch())
     restart_item.bind(
         "<Enter>", lambda _e: restart_item.config(background=theme.BG_RAISED)
@@ -521,6 +564,11 @@ def main():
         ]
         if open_monitors and not confirm_force_close(root, len(open_monitors)):
             return
+        try:
+            mcp_service.stop()
+        except RuntimeError as error:
+            messagebox.showerror("Close canceled", str(error), parent=root)
+            return
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", _on_close)
@@ -585,6 +633,16 @@ def main():
     _history_geometry = theme.pop_history_window_open()
     if _history_geometry is not None:
         root.after(350, lambda: _open_history(_history_geometry))
+
+    try:
+        _mcp_geometry = theme.pop_mcp_window_open()
+    except OSError as error:
+        messagebox.showerror(
+            "MCP", f"Could not restore the MCP window:\n{error}", parent=root,
+        )
+    else:
+        if _mcp_geometry is not None:
+            root.after(350, lambda: _open_mcp(geometry=_mcp_geometry))
 
     root.mainloop()
 

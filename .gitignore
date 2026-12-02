@@ -89,6 +89,8 @@ data/ado_identity.json.*.tmp
 data/nuget_feed_base.json
 data/nuget_feed_base.json.*.tmp
 data/history_window.flag
+data/mcp_window.flag
+data/mcp_history/
 
 # Local-only Copilot working notes (not shared with the team).
 .github/copilot-instructions.md

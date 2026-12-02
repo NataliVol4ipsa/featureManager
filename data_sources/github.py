@@ -10,6 +10,47 @@ class GitHubBoard(BoardSource):
     available = False
 
     @staticmethod
+    def create_test_report(pbi_id):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def find_test_reports(pbi_id):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def get_test_steps(report_id):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def edit_test_steps(report_id, expected_revision, operations):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def get_test_evidence(report_id):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def edit_test_evidence(report_id, expected_revision, html, mode="append"):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def list_test_report_attachments(report_id):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def download_test_report_attachment(report_id, attachment_id, destination_path=None):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def upload_test_report_attachment(report_id, expected_revision, source_path=None,
+                                      content_base64=None, file_name=None):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def delete_test_report_attachment(report_id, attachment_id, expected_revision):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
     def pr_completion_options(transition_work_items):
         if transition_work_items:
             return False, data_sources.unsupported("board")

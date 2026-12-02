@@ -1,0 +1,395 @@
+"""Offline REST and MCP coverage for Test Report reads, writes and transfers."""
+
+import asyncio
+import base64
+import copy
+import io
+import json
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import data_sources
+from data_sources import settings
+from data_sources.ado import test_reports as reports
+from mcp_history import Action, AuditHistory
+from mcp_service import McpService
+from mcp_tools import execute_tool, tool_definitions
+
+
+class FakeAdo:
+    def __init__(self):
+        self.items = {
+            42: {"id": 42, "rev": 3, "fields": {
+                "System.Title": "Feature", "System.WorkItemType": "Product Backlog Item",
+                "System.AreaPath": "Project\\Team", "System.IterationPath": "Project\\Sprint",
+            }, "relations": []},
+            100: {"id": 100, "rev": 1, "fields": {
+                "System.Title": "Test Report", "System.WorkItemType": "Test Case",
+                "System.Description": "<p>Existing evidence</p>",
+                reports.STEPS: (
+                    '<steps id="0" last="7"><step id="7" type="ValidateStep">'
+                    '<parameterizedString isformatted="true">&lt;p&gt;Old action&lt;/p&gt;</parameterizedString>'
+                    '<parameterizedString isformatted="true">&lt;p&gt;Old result&lt;/p&gt;</parameterizedString>'
+                    '<description>Preserve me</description></step></steps>'
+                ),
+            }, "relations": []},
+        }
+        self.blobs = {}
+        self.calls = []
+        self.fail_link = False
+        self.normalize_html = False
+        self.next_id = 101
+
+    def __call__(self, request, timeout):
+        parsed = urllib.parse.urlsplit(request.full_url)
+        path = urllib.parse.unquote(parsed.path.split("/_apis/wit/", 1)[1])
+        method = request.get_method()
+        self.calls.append((method, path, request))
+        if path.startswith("attachments"):
+            if method == "POST":
+                attachment_id = str(uuid.uuid4())
+                self.blobs[attachment_id] = (
+                    request.data, urllib.parse.parse_qs(parsed.query)["fileName"][0],
+                )
+                return self.response({"url": f"https://dev.azure.com/org/Project/_apis/wit/attachments/{attachment_id}?fileName=image.png"})
+            attachment_id = path.rsplit("/", 1)[-1]
+            return io.BytesIO(self.blobs[attachment_id][0])
+        if method == "POST":
+            item_id = self.next_id
+            self.next_id += 1
+            item = {"id": item_id, "rev": 0, "fields": {"System.WorkItemType": "Test Case"},
+                    "relations": []}
+            self.items[item_id] = item
+        else:
+            item_id = int(path.rsplit("/", 1)[-1])
+            if item_id not in self.items:
+                raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, io.BytesIO())
+            item = self.items[item_id]
+        if method in ("PATCH", "POST"):
+            if self.fail_link and method == "PATCH":
+                raise urllib.error.HTTPError(request.full_url, 412, "conflict", {}, io.BytesIO())
+            for operation in json.loads(request.data):
+                key = operation["path"]
+                if operation["op"] == "test":
+                    if operation["value"] != item["rev"]:
+                        raise AssertionError("Wrong revision test")
+                elif key.startswith("/fields/"):
+                    value = operation["value"]
+                    if self.normalize_html and isinstance(value, str):
+                        value = value.replace("<p>", "<P>").replace("</p>", " </P>")
+                    item["fields"][key[len("/fields/"):]] = value
+                elif operation["op"] == "remove":
+                    del item["relations"][int(key.rsplit("/", 1)[-1])]
+                elif key == "/relations/-":
+                    relation = copy.deepcopy(operation["value"])
+                    if relation["rel"] == "AttachedFile":
+                        attachment_id = reports._attachment_id(relation["url"])
+                        content, name = self.blobs[attachment_id]
+                        relation.setdefault("attributes", {}).update(name=name, resourceSize=len(content))
+                    item["relations"].append(relation)
+                    if relation["rel"] == reports.TESTS:
+                        parent_id = int(relation["url"].rsplit("/", 1)[-1])
+                        self.items[parent_id]["relations"].append({
+                            "rel": reports.TESTED_BY,
+                            "url": f"https://dev.azure.com/org/Project/_apis/wit/workitems/{item_id}",
+                        })
+            item["rev"] += 1
+        return self.response(item)
+
+    @staticmethod
+    def response(data):
+        return io.BytesIO(json.dumps(data).encode("utf-8"))
+
+
+class TestReportTests(unittest.TestCase):
+    def setUp(self):
+        self.ado = FakeAdo()
+        self.patches = [
+            patch("pbi.load_secrets", return_value={
+                "ado_organization_url": "https://dev.azure.com/org", "ado_project": "Project",
+            }),
+            patch("data_sources.ado.board._ado_auth_header", return_value=("Basic PRIVATE", None)),
+            patch("urllib.request.urlopen", side_effect=self.ado),
+            patch.object(settings, "_selection", dict.fromkeys(settings.SOURCES, "ADO")),
+        ]
+        for item in self.patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def call(self, name, **kwargs):
+        return execute_tool(name, {"reason": "Offline verification", **kwargs})
+
+    def test_create_defaults_pbi_link_duplicates_and_existence(self):
+        self.assertFalse(self.call("find_test_reports", pbi_id=42)["exists"])
+        first = self.call("create_test_report", pbi_id=42)
+        second = self.call("create_test_report", pbi_id=42)
+        self.assertNotEqual(first["report_id"], second["report_id"])
+        stored = self.ado.items[first["report_id"]]
+        self.assertEqual(stored["fields"][reports.APPLICATION], "Obelix")
+        self.assertEqual(stored["fields"][reports.SUCCESS], "Yes")
+        self.assertEqual(stored["fields"]["System.Title"], "Test Report")
+        self.assertEqual(stored["fields"]["System.AreaPath"], "Project\\Team")
+        self.assertEqual(stored["fields"]["System.IterationPath"], "Project\\Sprint")
+        self.assertEqual(stored["relations"][0]["rel"], reports.TESTS)
+        found = self.call("find_test_reports", pbi_id=42)
+        self.assertTrue(found["exists"])
+        self.assertEqual({row["report_id"] for row in found["reports"]},
+                         {first["report_id"], second["report_id"]})
+        create_request = next(req for method, path, req in self.ado.calls if method == "POST")
+        self.assertEqual(create_request.get_header("Content-type"), "application/json-patch+json")
+        with self.assertRaises(reports.ReportError):
+            self.call("find_test_reports", pbi_id=999)
+
+    def test_steps_batch_edit_preserves_ids_and_untouched_xml_and_escapes_html(self):
+        before = self.call("get_test_steps", report_id=100)
+        self.assertEqual(before["steps"][0]["step_id"], 7)
+        edited = self.call("edit_test_steps", report_id=100, expected_revision=1, operations=[
+            {"op": "update", "step_id": 7, "action": "<p>A & B</p>"},
+            {"op": "add", "action": "<p>New</p>", "expected_result": "<p>Works</p>"},
+        ])
+        self.assertEqual([row["step_id"] for row in edited["steps"]], [7, 8])
+        self.assertEqual(edited["steps"][0]["expected_result"], "<p>Old result</p>")
+        root = reports._parse_steps(self.ado.items[100]["fields"][reports.STEPS])
+        self.assertEqual(root[0].get("type"), "ValidateStep")
+        self.assertEqual(root[0].findtext("description"), "Preserve me")
+        self.assertIn("&lt;p&gt;A &amp; B&lt;/p&gt;", self.ado.items[100]["fields"][reports.STEPS])
+        edited = self.call("edit_test_steps", report_id=100, expected_revision=2, operations=[
+            {"op": "delete", "step_id": 7},
+            {"op": "add", "after_step_id": 0, "action": "First", "expected_result": "OK"},
+        ])
+        self.assertEqual([row["step_id"] for row in edited["steps"]], [9, 8])
+        patch_request = next(req for method, path, req in self.ado.calls if method == "PATCH")
+        self.assertEqual(json.loads(patch_request.data)[0], {"op": "test", "path": "/rev", "value": 1})
+        self.assertNotIn(reports.SUCCESS, json.dumps(json.loads(patch_request.data)))
+
+    def test_stale_revision_and_invalid_steps_never_write(self):
+        for operations, revision in (
+            ([{"op": "delete", "step_id": 7}], 99),
+            ([{"op": "update", "step_id": 99, "action": "missing"}], 1),
+        ):
+            with self.subTest(operations=operations), self.assertRaises(reports.ReportError):
+                self.call("edit_test_steps", report_id=100,
+                          expected_revision=revision, operations=operations)
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.ado.calls))
+        self.ado.items[100]["fields"][reports.STEPS] = '<steps><compref id="2" ref="3"/></steps>'
+        with self.assertRaisesRegex(reports.ReportError, "Shared"):
+            self.call("get_test_steps", report_id=100)
+
+    def test_evidence_append_replace_and_html_normalization(self):
+        self.ado.normalize_html = True
+        edited = self.call("edit_test_evidence", report_id=100, expected_revision=1,
+                          html="<p>More evidence</p>")
+        self.assertIn("Existing evidence", edited["html"])
+        self.assertIn("More evidence", edited["html"])
+        read = self.call("get_test_evidence", report_id=100)
+        self.assertEqual(read["revision"], 2)
+        edited = self.call("edit_test_evidence", report_id=100, expected_revision=2,
+                          html="<p>Replacement</p>", mode="replace")
+        self.assertNotIn("Existing evidence", edited["html"])
+        self.assertIn("Replacement", edited["html"])
+        self.ado.items[100]["multilineFieldsFormat"] = {"System.Description": "markdown"}
+        count = len(self.ado.calls)
+        with self.assertRaisesRegex(reports.ReportError, "not HTML"):
+            self.call("edit_test_evidence", report_id=100, expected_revision=3, html="test")
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.ado.calls[count:]))
+
+    def test_attachments_base64_file_transfer_and_relation_removal(self):
+        uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                             content_base64=base64.b64encode(b"image bytes").decode(),
+                             file_name="image & example.png")
+        attachment_id = uploaded["attachment_id"]
+        listed = self.call("list_test_report_attachments", report_id=100)
+        self.assertEqual(listed["attachments"][0]["attachment_id"], attachment_id)
+        self.assertEqual(listed["attachments"][0]["name"], "image & example.png")
+        self.assertNotIn("_relation_index", listed["attachments"][0])
+        downloaded = self.call("download_test_report_attachment", report_id=100,
+                               attachment_id=attachment_id)
+        self.assertEqual(base64.b64decode(downloaded["content_base64"]), b"image bytes")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "download.png"
+            saved = self.call("download_test_report_attachment", report_id=100,
+                              attachment_id=attachment_id, destination_path=str(path))
+            self.assertNotIn("content_base64", saved)
+            self.assertEqual(path.read_bytes(), b"image bytes")
+            with self.assertRaises(reports.ReportError):
+                self.call("download_test_report_attachment", report_id=100,
+                          attachment_id=attachment_id, destination_path=str(path))
+            self.assertEqual(path.read_bytes(), b"image bytes")
+            local = self.call("upload_test_report_attachment", report_id=100, expected_revision=2,
+                              source_path=str(path))
+            self.assertEqual(local["size_bytes"], len(b"image bytes"))
+        with self.assertRaisesRegex(reports.ReportError, "not linked"):
+            self.call("download_test_report_attachment", report_id=100,
+                      attachment_id=str(uuid.uuid4()))
+        deleted = self.call("delete_test_report_attachment", report_id=100,
+                            expected_revision=3, attachment_id=attachment_id)
+        self.assertTrue(deleted["removed_from_report"])
+        self.assertEqual(len(self.call("list_test_report_attachments", report_id=100)["attachments"]), 1)
+        self.assertIn(attachment_id, self.ado.blobs)
+
+    def test_partial_upload_failure_reports_existing_blob_without_retry(self):
+        self.ado.fail_link = True
+        with self.assertRaises(reports.ReportError) as caught:
+            self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                      content_base64="dGVzdA==", file_name="image.png")
+        self.assertTrue(caught.exception.details["upload_accepted"])
+        self.assertIn(caught.exception.details["attachment_id"], self.ado.blobs)
+        self.assertEqual(len(self.ado.blobs), 1)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+
+    def test_attachment_validation_before_upload_and_stale_guard(self):
+        for kwargs in (
+            {"source_path": "relative.png"},
+            {"content_base64": "not-base64", "file_name": "image.png"},
+            {"content_base64": "dGVzdA==", "file_name": "..\\image.png"},
+            {"content_base64": "dGVzdA==", "file_name": "image.png", "expected_revision": 9},
+            {"source_path": "C:\\missing", "content_base64": "dGVzdA==", "file_name": "image.png"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises((reports.ReportError, ValueError)):
+                self.call("upload_test_report_attachment",
+                          **{"report_id": 100, "expected_revision": 1, **kwargs})
+        self.assertEqual(self.ado.blobs, {})
+
+    def test_attachment_limit_accepts_boundary_and_rejects_larger_upload_and_download(self):
+        with patch.object(reports, "MAX_ATTACHMENT_BYTES", 4):
+            uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                                 content_base64="dGVzdA==", file_name="image.png")
+            self.assertEqual(uploaded["size_bytes"], 4)
+            attachment_id = uploaded["attachment_id"]
+            downloaded = self.call("download_test_report_attachment", report_id=100,
+                                   attachment_id=attachment_id)
+            self.assertEqual(downloaded["size_bytes"], 4)
+            with self.assertRaisesRegex(reports.ReportError, "limit"):
+                self.call("upload_test_report_attachment", report_id=100, expected_revision=2,
+                          content_base64=base64.b64encode(b"12345").decode(), file_name="too-big.png")
+            self.ado.blobs[attachment_id] = (b"12345", "image.png")
+            with self.assertRaisesRegex(reports.ReportError, "limit"):
+                self.call("download_test_report_attachment", report_id=100,
+                          attachment_id=attachment_id)
+
+    def test_creation_verification_failure_returns_created_id_without_retrying(self):
+        original = self.ado.__call__
+
+        def unexpected_fields(request, timeout):
+            response = original(request, timeout)
+            if request.get_method() == "GET" and "/workitems/101?" in request.full_url:
+                body = json.load(response)
+                response.close()
+                body["fields"][reports.SUCCESS] = "No"
+                return FakeAdo.response(body)
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=unexpected_fields):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("create_test_report", pbi_id=42)
+        self.assertTrue(caught.exception.details["created"])
+        self.assertEqual(caught.exception.details["report_id"], 101)
+        self.assertEqual(len([method for method, _, _ in self.ado.calls if method == "POST"]), 1)
+
+    def test_provider_selection_blocks_ado_and_catalogue_hints_are_correct(self):
+        with patch.object(settings, "_selection", dict.fromkeys(settings.SOURCES, "GitHub")):
+            for action, args in (
+                ("create_test_report", {"pbi_id": 42}),
+                ("get_test_steps", {"report_id": 100}),
+            ):
+                with self.assertRaises(data_sources.SourceUnavailableError):
+                    self.call(action, **args)
+        self.assertEqual(self.ado.calls, [])
+        catalogue = {tool.name: tool for tool in tool_definitions()}
+        self.assertEqual(set(catalogue), {action.value for action in Action})
+        self.assertTrue(catalogue["get_test_evidence"].annotations.readOnlyHint)
+        self.assertFalse(catalogue["create_test_report"].annotations.readOnlyHint)
+        self.assertFalse(catalogue["download_test_report_attachment"].annotations.readOnlyHint)
+        self.assertTrue(catalogue["delete_test_report_attachment"].annotations.destructiveHint)
+
+    def test_service_records_report_id_without_persisting_evidence_or_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = McpService(AuditHistory(directory))
+            result = asyncio.run(service._call("edit_test_evidence", {
+                "report_id": 100, "expected_revision": 1, "html": "<p>PRIVATE_EVIDENCE</p>",
+                "reason": "Update evidence",
+            }, "test client"))
+            self.assertFalse(result.isError)
+            log = service.history.events()
+            self.assertEqual(len(log), 1)
+            self.assertEqual(log[0]["report_id"], 100)
+            self.assertEqual(log[0]["outcome"], "ok")
+            self.assertNotIn("PRIVATE_EVIDENCE", json.dumps(log))
+            self.assertNotIn("Basic PRIVATE", result.model_dump_json())
+
+    def test_real_mcp_report_workflow_and_durable_audit(self):
+        async def workflow(directory):
+            import httpx
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+            service = McpService(AuditHistory(directory), port=0)
+            service.start()
+            try:
+                for _ in range(200):
+                    if service.error:
+                        self.fail(service.error)
+                    if service._server is not None and service._server.started:
+                        break
+                    await asyncio.sleep(0.025)
+                else:
+                    self.fail("MCP server did not start.")
+                async with httpx.AsyncClient(trust_env=False) as http:
+                    async with streamable_http_client(service.url, http_client=http) as (read, write, _):
+                        async with ClientSession(read, write) as client:
+                            await client.initialize()
+
+                            async def call(name, **kwargs):
+                                result = await client.call_tool(
+                                    name, {"reason": "Offline integration test", **kwargs},
+                                )
+                                self.assertFalse(result.isError, result)
+                                return result.structuredContent
+
+                            created = await call("create_test_report", pbi_id=42)
+                            report_id = created["report_id"]
+                            found = await call("find_test_reports", pbi_id=42)
+                            self.assertEqual(found["reports"][0]["report_id"], report_id)
+                            steps = await call("get_test_steps", report_id=report_id)
+                            self.assertEqual(steps["steps"], [])
+                            await call("edit_test_steps", report_id=report_id,
+                                       expected_revision=steps["revision"], operations=[
+                                           {"op": "add", "action": "Open", "expected_result": "Ready"},
+                                       ])
+                            evidence = await call("get_test_evidence", report_id=report_id)
+                            uploaded = await call(
+                                "upload_test_report_attachment", report_id=report_id,
+                                expected_revision=evidence["revision"],
+                                file_name="evidence.png", content_base64="dGVzdA==",
+                            )
+                            await call(
+                                "edit_test_evidence", report_id=report_id,
+                                expected_revision=uploaded["revision"], html=uploaded["image_html"],
+                            )
+                            listed = await call("list_test_report_attachments", report_id=report_id)
+                            downloaded = await call(
+                                "download_test_report_attachment", report_id=report_id,
+                                attachment_id=uploaded["attachment_id"],
+                            )
+                            self.assertEqual(downloaded["content_base64"], "dGVzdA==")
+                            await call("delete_test_report_attachment", report_id=report_id,
+                                       attachment_id=uploaded["attachment_id"],
+                                       expected_revision=listed["revision"])
+                records = AuditHistory(directory).events(include_history=True)
+                self.assertEqual(len(records), 10)
+                self.assertTrue(all(record["outcome"] == "ok" for record in records))
+                self.assertEqual(records[0]["report_id"], report_id)
+                self.assertNotIn("dGVzdA==", json.dumps(records))
+            finally:
+                await asyncio.to_thread(service.stop)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(workflow(directory))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,57 @@ class BoardSource(ABC):
 
     @staticmethod
     @abstractmethod
+    def create_test_report(pbi_id):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def find_test_reports(pbi_id):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def get_test_steps(report_id):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def edit_test_steps(report_id, expected_revision, operations):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def get_test_evidence(report_id):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def edit_test_evidence(report_id, expected_revision, html, mode="append"):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def list_test_report_attachments(report_id):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def download_test_report_attachment(report_id, attachment_id, destination_path=None):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def upload_test_report_attachment(report_id, expected_revision, source_path=None,
+                                      content_base64=None, file_name=None):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def delete_test_report_attachment(report_id, attachment_id, expected_revision):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
     def pr_completion_options(transition_work_items):
         """Return (ok, options_or_error) for board transitions on PR completion."""
         raise NotImplementedError

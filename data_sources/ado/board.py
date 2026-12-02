@@ -1,6 +1,7 @@
 """ADO board strategy; existing provider behavior."""
 
 from ..contracts import BoardSource
+from . import test_reports
 import ado_auth
 import base64
 import json
@@ -265,6 +266,17 @@ def get_work_item_report_details_for_repo(name, path, work_item_id):
 
 
 class AdoBoard(BoardSource):
+    create_test_report = staticmethod(test_reports.create_test_report)
+    find_test_reports = staticmethod(test_reports.find_test_reports)
+    get_test_steps = staticmethod(test_reports.get_test_steps)
+    edit_test_steps = staticmethod(test_reports.edit_test_steps)
+    get_test_evidence = staticmethod(test_reports.get_test_evidence)
+    edit_test_evidence = staticmethod(test_reports.edit_test_evidence)
+    list_test_report_attachments = staticmethod(test_reports.list_test_report_attachments)
+    download_test_report_attachment = staticmethod(test_reports.download_test_report_attachment)
+    upload_test_report_attachment = staticmethod(test_reports.upload_test_report_attachment)
+    delete_test_report_attachment = staticmethod(test_reports.delete_test_report_attachment)
+
     @staticmethod
     def pr_completion_options(transition_work_items):
         return True, {"transitionWorkItems": bool(transition_work_items)}

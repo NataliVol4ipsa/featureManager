@@ -8,6 +8,72 @@ Run it with:
 python featureManager.py
 ```
 
+## MCP access from VS Code
+
+Install the optional MCP integration once, then run Feature Manager normally:
+
+```powershell
+python -m pip install -r requirements-mcp.txt
+```
+
+The app serves Streamable HTTP at `http://127.0.0.1:8765/mcp` while running.
+Add this server to your VS Code MCP configuration (user-level for all workspaces,
+or workspace-level):
+
+```json
+{
+  "servers": {
+    "feature-manager": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Tools read PBI details, create/find linked **Test Report** Test Cases, read/edit
+steps and HTML evidence, and list/download/upload/remove attachments. Every
+call requires a text `reason`; edits require the current report revision.
+ADO authentication remains inside the app; no ADO credentials belong in the
+MCP configuration. See [MCP tools](docs/mcp.md) for inputs and examples.
+
+Start and trust the server in VS Code, then enable its tool in Copilot's tool
+picker. Copilot discovers available tools automatically through MCP's
+`tools/list`: each tool supplies its description, input schema and read-only
+metadata. No separate skill or instructions file is needed. For example, ask:
+**"Use Feature Manager to get details of PBI 514231."** Copilot supplies the ID
+and audit reason; authentication stays inside Feature Manager.
+
+**MCP**, to the right of **Tools**, opens a non-blocking live audit log with a
+purple title bar; other app features remain usable. If open during an app or
+theme restart, the window reopens at its previous position and size.
+Each request appears once as pending, then the same row and saved
+JSON record update with the outcome, response size and duration. Older
+start/completion pairs are combined when loading history. Hover over
+clipped cells for their full text; hover over an outcome for request/error
+details. Scrolling up pauses following; returning to the bottom resumes it.
+Filters default to the current app session; other time ranges include earlier
+sessions. Duration comparisons use truncated whole seconds (1.99 compares as 1),
+while JSON keeps fractional seconds. Response sizes count UTF-8 bytes of the
+MCP tool-result JSON, excluding the JSON-RPC envelope and HTTP headers.
+
+History is saved atomically to `data/mcp_history/<session-id>.json`, excluded
+from Git, with no automatic deletion or retention limit. Logs store request
+metadata and outcomes, not PBI response bodies or authentication headers.
+Clearing filters never deletes history. Failed audit writes refuse requests
+or report an unsaved completion explicitly. Closing the log does not stop MCP.
+
+This initial version has **no token authentication or tool permissions**.
+It binds only to loopback and validates Host/Origin headers, but other local
+processes can read/write work items and transfer local files through it.
+Caller names come from MCP client metadata
+and are **unverified**. Keep the port local; do not proxy it onto a network.
+Missing dependencies or an occupied port are shown in the MCP window without
+preventing normal GUI use.
+
+Offline MCP, Test Report and viewer checks:
+`python -m unittest test_mcp test_test_reports`.
+
 ## Rebase on master
 
 **Rebase current branch on master** works with mixed selections in Services
