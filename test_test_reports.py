@@ -124,6 +124,17 @@ class TestReportTests(unittest.TestCase):
     def call(self, name, **kwargs):
         return execute_tool(name, {"reason": "Offline verification", **kwargs})
 
+    def test_project_setting_accepts_plain_or_url_encoded_names(self):
+        for project in ("Project Name", "Project%20Name"):
+            with self.subTest(project=project), patch("pbi.load_secrets", return_value={
+                "ado_organization_url": "https://dev.azure.com/org", "ado_project": project,
+            }):
+                client = reports._Client()
+                self.assertEqual(client.base, "https://dev.azure.com/org/Project%20Name/_apis/wit")
+                self.assertIn("/Project%20Name/_workitems/", client.summary(self.ado.items[100])["url"])
+                self.call("find_test_reports", pbi_id=42)
+                self.assertNotIn("%2520", self.ado.calls[-1][2].full_url)
+
     def test_create_defaults_pbi_link_duplicates_and_existence(self):
         self.assertFalse(self.call("find_test_reports", pbi_id=42)["exists"])
         first = self.call("create_test_report", pbi_id=42)
@@ -144,6 +155,35 @@ class TestReportTests(unittest.TestCase):
         self.assertEqual(create_request.get_header("Content-type"), "application/json-patch+json")
         with self.assertRaises(reports.ReportError):
             self.call("find_test_reports", pbi_id=999)
+
+    def test_find_returns_all_linked_reports_regardless_of_title(self):
+        first = self.call("create_test_report", pbi_id=42)
+        second = self.call("create_test_report", pbi_id=42)
+        self.ado.items[second["report_id"]]["fields"]["System.Title"] = "Regression results"
+        self.ado.items[103] = {
+            "id": 103, "rev": 1,
+            "fields": {"System.WorkItemType": "Task", "System.Title": "Test Report"},
+            "relations": [],
+        }
+        relations = self.ado.items[42]["relations"]
+        relations.extend([
+            copy.deepcopy(relations[0]),
+            {"rel": reports.TESTED_BY,
+             "url": "https://dev.azure.com/org/Project/_apis/wit/workitems/103"},
+            {"rel": "System.LinkTypes.Related",
+             "url": "https://dev.azure.com/org/Project/_apis/wit/workitems/100"},
+        ])
+        self.ado.calls.clear()
+        found = self.call("find_test_reports", pbi_id=42)
+        self.assertTrue(found["exists"])
+        self.assertEqual(found["pbi_id"], 42)
+        self.assertEqual(
+            [(row["report_id"], row["title"]) for row in found["reports"]],
+            [(first["report_id"], "Test Report"), (second["report_id"], "Regression results")],
+        )
+        self.assertTrue(all({"report_id", "title", "url", "revision"} <= row.keys()
+                            for row in found["reports"]))
+        self.assertTrue(all(method == "GET" for method, _, _ in self.ado.calls))
 
     def test_steps_batch_edit_preserves_ids_and_untouched_xml_and_escapes_html(self):
         before = self.call("get_test_steps", report_id=100)

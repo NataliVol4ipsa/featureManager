@@ -19,7 +19,7 @@ explicitly unsupported.
 |---|---|---|
 | `get_pbi_details` | `pbi_id` | ID, title, description |
 | `create_test_report` | `pbi_id` | New report ID, revision, URL |
-| `find_test_reports` | `pbi_id` | `exists` and matching reports |
+| `find_test_reports` | `pbi_id` | `exists` and all linked reports, regardless of title |
 | `get_test_steps` | `report_id` | Revision and ordered `steps` table |
 | `edit_test_steps` | `report_id`, `expected_revision`, `operations` | Saved revision and steps |
 | `get_test_evidence` | `report_id` | Revision, `html`, attachments |
@@ -46,9 +46,13 @@ Setting success records the caller's requested value; it does not execute or
 verify tests.
 
 Multiple reports per PBI are allowed. **Creation always makes a new report**,
-so call `find_test_reports` first if duplicates are not intended. Discovery
-returns linked Test Cases with the exact title `Test Report`; it does not
-search unrelated work items by title. Subsequent operations use a report ID.
+so call `find_test_reports` first if duplicates are not intended. Pass the PBI
+number as `pbi_id`; discovery returns every Test Case linked through
+**Tested By**, regardless of its title, including reports not created by this
+app. Each entry contains `report_id`, `title`, `url` and `revision`. Duplicate
+links appear once; unrelated links and non-Test-Case work items are excluded.
+An empty result has `exists: false` and `reports: []`. Subsequent operations
+use a report ID.
 
 ### Steps: batched, granular edits
 
@@ -131,6 +135,13 @@ again. Cancellation does not necessarily stop an in-progress ADO request.
 The audit log stores action, reason, PBI/report IDs, status, response size and
 duration, but not step/evidence bodies, attachment contents or authentication
 headers. Error results never include raw ADO response bodies or credentials.
+**JSON payload**, after **Caller**, previews 20 characters of the tool arguments;
+hover for the full sanitized JSON. Reason is shown separately. Payloads retain
+IDs, revisions, modes, file paths and step-operation metadata; bodies and unknown
+fields are redacted. Older records without saved payloads show `-`.
+The log displays an **Error message** column after **Reason**, with full text
+on hover; both columns preview 40 characters. **Response (KB)** is the rightmost column (1 KB = 1024 bytes, two
+decimal places); JSON history retains the original byte count.
 
 This version intentionally has **no token authentication or tool permissions**.
 Other local processes can invoke writes or local-file transfers. Keep it

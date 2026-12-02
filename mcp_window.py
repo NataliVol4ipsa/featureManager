@@ -1,5 +1,6 @@
 """MCP audit viewer: padded text columns, filters and scroll-follow behavior."""
 
+import json
 import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
@@ -11,7 +12,8 @@ from widgets import Tooltip
 
 _COLUMNS = (
     ("Datetime", 23), ("Action", 22), ("Caller (unverified)", 25),
-    ("Outcome", 9), ("Response (B)", 12), ("Time (s)", 11), ("Reason", 80),
+    ("JSON payload", 20), ("Outcome", 9), ("Time (s)", 11), ("Reason", 40),
+    ("Error message", 40), ("Response (KB)", 13),
 )
 
 
@@ -244,15 +246,17 @@ class McpWindow(tk.Toplevel):
                 datetime.fromisoformat(event["datetime"]).astimezone().strftime(
                     "%Y-%m-%d %H:%M:%S.%f"
                 )[:-3],
-                event["action"], event["caller"], event["outcome"],
-                "-" if event["response_bytes"] is None else str(event["response_bytes"]),
+                event["action"], event["caller"],
+                "-" if event.get("payload") is None else json.dumps(event["payload"]),
+                event["outcome"],
                 "-" if duration is None else f"{duration:.3f}",
-                event["reason"],
+                event["reason"], event.get("error", ""),
+                "-" if event["response_bytes"] is None else f"{event['response_bytes'] / 1024:.2f}",
             )
             for column, (value, (_, width)) in enumerate(zip(values, _COLUMNS)):
                 tag = f"cell_{index}_{column}"
                 full = str(value)
-                if column == 3:
+                if column == 4:
                     full += (
                         f"\nRequest: {event['request_id']}"
                         f"\nPBI ID: {event.get('pbi_id')}"

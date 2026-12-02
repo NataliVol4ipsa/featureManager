@@ -52,7 +52,8 @@ _TOOLS = {
         {"pbi_id": _ID}, ["pbi_id"], False,
     ),
     Action.FIND_TEST_REPORTS: (
-        "Check whether a PBI has linked Test Cases titled Test Report. Returns exists and all matching report IDs, URLs and revisions.",
+        "Find ALL test reports for a PBI number (pbi_id): every Test Case linked through Tested By, regardless of title. "
+        "Returns exists and reports with report_id, title, URL and revision. Duplicate links are returned only once.",
         {"pbi_id": _ID}, ["pbi_id"], True,
     ),
     Action.GET_TEST_STEPS: (

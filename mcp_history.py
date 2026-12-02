@@ -30,6 +30,27 @@ TIME_RANGES = ("Current session", "Last hour", "Today", "Last 7 days",
                "All history", "Custom")
 
 
+def audit_payload(arguments):
+    """Keep useful request metadata without persisting bodies or credentials."""
+    metadata = {
+        "pbi_id", "report_id", "expected_revision", "attachment_id", "mode",
+        "source_path", "destination_path", "file_name", "op", "step_id",
+        "after_step_id",
+    }
+    result = {}
+    for key, value in arguments.items():
+        if key == "reason":
+            continue
+        if key == "operations" and isinstance(value, list):
+            result[key] = [audit_payload(item) if isinstance(item, dict) else "[redacted]"
+                           for item in value]
+        elif key in metadata and isinstance(value, (str, int, float, bool, type(None))):
+            result[key] = value
+        else:
+            result[key] = "[redacted]"
+    return result
+
+
 def _merge_record(previous, update):
     return {
         **previous, **update,

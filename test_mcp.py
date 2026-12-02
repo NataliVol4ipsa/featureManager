@@ -21,7 +21,7 @@ try:
 except ModuleNotFoundError as error:
     raise unittest.SkipTest("Install requirements-mcp.txt to run MCP tests.") from error
 
-from mcp_history import Action, AuditHistory, filter_events
+from mcp_history import Action, AuditHistory, audit_payload, filter_events
 from mcp_service import McpService
 from mcp_window import McpWindow, clipped
 import theme
@@ -37,6 +37,22 @@ def event(**changes):
 
 
 class AuditTests(unittest.TestCase):
+    def test_payload_preserves_metadata_but_redacts_bodies_and_credentials(self):
+        payload = audit_payload({
+            "report_id": 100, "expected_revision": 5, "reason": "Already shown separately",
+            "html": "<p>PRIVATE_EVIDENCE</p>", "content_base64": "PRIVATE_BYTES",
+            "authorization": "PRIVATE_TOKEN", "mode": "append",
+            "operations": [{"op": "update", "step_id": 7, "action": "PRIVATE_STEP",
+                            "expected_result": "PRIVATE_RESULT"}],
+        })
+        self.assertEqual(payload["report_id"], 100)
+        self.assertEqual(payload["expected_revision"], 5)
+        self.assertEqual(payload["operations"][0]["op"], "update")
+        self.assertEqual(payload["operations"][0]["step_id"], 7)
+        self.assertEqual(payload["mode"], "append")
+        self.assertNotIn("reason", payload)
+        self.assertNotIn("PRIVATE", json.dumps(payload))
+
     def test_permanent_sessions_and_integer_duration_filters(self):
         with tempfile.TemporaryDirectory() as directory:
             first = AuditHistory(directory)
@@ -255,6 +271,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     })
                     completed = self.history.events()[-1]
                     self.assertEqual(completed["caller"], "VS Code test 1.2")
+                    self.assertEqual(completed["payload"], {"pbi_id": 42})
                     self.assertEqual(completed["outcome"], "ok")
                     self.assertGreater(completed["duration_seconds"], 0)
                     self.assertEqual(completed["response_bytes"], len(
@@ -355,7 +372,7 @@ class ViewerTests(unittest.TestCase):
         self.assertIn("ok", content)
         self.assertEqual(content.count("get_pbi_details"), 1)
         self.assertIn("1.990", content)
-        self.assertIn("123", content)
+        self.assertIn("0.12", content)
         self.assertNotIn(long_reason, content)
         self.assertEqual(len(clipped(long_reason)), 80)
         self.assertEqual(self.window._cell_text["cell_0_6"], long_reason)
@@ -417,13 +434,39 @@ class ViewerTests(unittest.TestCase):
         self.window._render()
         self.root.update()
         self.assertEqual(self.window.text.index("@0,0"), before)
-        self.assertEqual(self.window._cell_text["cell_30_4"], "200")
+        self.assertEqual(self.window._cell_text["cell_30_8"], "0.20")
         self.window.text.yview_moveto(1)
         self.root.update()
         self.service.history.append(event(reason="Arrived at bottom"))
         self.window._render()
         self.root.update()
         self.assertAlmostEqual(self.window.text.yview()[1], 1, places=3)
+
+    def test_error_column_and_response_kb_update_in_place(self):
+        long_error = "Failed to fetch report: " + "details " * 20
+        pending = self.service.history.append(event(
+            reason="Lookup report", payload={"pbi_id": 42, "expected_revision": 10},
+        ))
+        self.window._render()
+        self.assertEqual(self.window.text.get("2.0", "2.end").split(" | ")[-1].strip(), "-")
+        self.service.history.append({
+            **pending, "outcome": "fail", "error": long_error,
+            "response_bytes": 1536, "duration_seconds": 1.5,
+        })
+        self.service.history.append(event(reason="Empty response", outcome="ok", response_bytes=0))
+        self.window._render()
+        headers = [value.strip() for value in self.window.text.get("1.0", "1.end").split(" | ")]
+        row = [value.strip() for value in self.window.text.get("2.0", "2.end").split(" | ")]
+        self.assertEqual(headers, ["Datetime", "Action", "Caller (unverified)", "JSON payload", "Outcome",
+                                   "Time (s)", "Reason", "Error message", "Response (KB)"])
+        payload = json.dumps(pending["payload"])
+        self.assertEqual(row[3], clipped(payload, 20))
+        self.assertEqual(self.window._cell_text["cell_0_3"], payload)
+        self.assertEqual(row[4:], ["fail", "1.500", "Lookup report", clipped(long_error, 40), "1.50"])
+        self.assertEqual(self.window._cell_text["cell_0_7"], long_error)
+        self.assertNotIn(long_error, self.window.text.get("1.0", "end"))
+        self.assertEqual(self.window.text.get("3.0", "3.end").split(" | ")[-1].strip(), "0.00")
+        self.assertEqual(self.service.history.events()[0]["response_bytes"], 1536)
 
 
 if __name__ == "__main__":

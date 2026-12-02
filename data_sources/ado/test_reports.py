@@ -162,7 +162,7 @@ class _Client:
         from .board import _ado_auth_header
         settings = pbi.load_secrets()
         self.organization = (settings.get("ado_organization_url") or "").strip().rstrip("/")
-        self.project = (settings.get("ado_project") or "").strip()
+        self.project = urllib.parse.unquote((settings.get("ado_project") or "").strip())
         if not self.organization or not self.project:
             raise ReportError("Configure ado_organization_url and ado_project in Feature Manager.")
         self.auth, error = _ado_auth_header()
@@ -289,7 +289,7 @@ def find_test_reports(pbi_id):
         seen.add(item_id)
         item = client.item(int(item_id), report=False)
         fields = item.get("fields") or {}
-        if fields.get("System.WorkItemType") == "Test Case" and fields.get("System.Title") == TITLE:
+        if fields.get("System.WorkItemType") == "Test Case":
             reports.append(client.summary(item))
     return {"pbi_id": pbi_id, "exists": bool(reports), "reports": reports}
 

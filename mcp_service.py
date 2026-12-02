@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 
 import data_sources
 from data_sources.ado.test_reports import ReportError
-from mcp_history import Action, AuditHistory
+from mcp_history import Action, AuditHistory, audit_payload
 from mcp_tools import InvalidToolInput, execute_tool, tool_definitions
 
 
@@ -115,6 +115,7 @@ class McpService:
             "reason": reason if isinstance(reason, str) else "",
             "pbi_id": arguments.get("pbi_id"),
             "report_id": arguments.get("report_id"),
+            "payload": audit_payload(arguments),
         }
         try:
             self.history.append({
