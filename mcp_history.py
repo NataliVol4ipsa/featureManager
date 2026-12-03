@@ -24,6 +24,10 @@ class Action(StrEnum):
     UPLOAD_TEST_REPORT_ATTACHMENT = "upload_test_report_attachment"
     UNLINK_TEST_REPORT_ATTACHMENT = "unlink_test_report_attachment"
     DELETE_TEST_REPORT_ATTACHMENT = "delete_test_report_attachment"
+    UPLOAD_TEST_REPORT_ATTACHMENTS = "upload_test_report_attachments"
+    DOWNLOAD_TEST_REPORT_ATTACHMENTS = "download_test_report_attachments"
+    UNLINK_TEST_REPORT_ATTACHMENTS = "unlink_test_report_attachments"
+    DELETE_TEST_REPORT_ATTACHMENTS = "delete_test_report_attachments"
 
 
 HISTORY_DIR = Path(__file__).resolve().parent / "data" / "mcp_history"
@@ -36,15 +40,17 @@ def audit_payload(arguments):
     metadata = {
         "pbi_id", "report_id", "expected_revision", "attachment_id", "mode",
         "source_path", "destination_path", "file_name", "op", "step_id",
-        "after_step_id", "inline_only",
+        "after_step_id", "inline_only", "response_mode",
     }
     result = {}
     for key, value in arguments.items():
         if key == "reason":
             continue
-        if key == "operations" and isinstance(value, list):
+        if key in ("operations", "attachments") and isinstance(value, list):
             result[key] = [audit_payload(item) if isinstance(item, dict) else "[redacted]"
                            for item in value]
+        elif key == "attachment_ids" and isinstance(value, list):
+            result[key] = [item if isinstance(item, str) else "[redacted]" for item in value]
         elif key in metadata and isinstance(value, (str, int, float, bool, type(None))):
             result[key] = value
         else:

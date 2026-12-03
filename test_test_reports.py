@@ -16,7 +16,7 @@ from unittest.mock import patch
 import data_sources
 from data_sources import settings
 from data_sources.ado import test_reports as reports
-from mcp_history import Action, AuditHistory
+from mcp_history import Action, AuditHistory, audit_payload
 from mcp_service import McpService
 from mcp_tools import execute_tool, tool_definitions
 
@@ -444,6 +444,234 @@ class TestReportTests(unittest.TestCase):
                 self.call("upload_test_report_attachment",
                           **{"report_id": 100, "expected_revision": 1, **kwargs})
         self.assertEqual(self.ado.blobs, {})
+
+    def test_batch_upload_mixed_files_uses_one_guarded_patch_and_returns_all_handles(self):
+        uploaded = self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                             attachments=[
+                                 {"content_base64": "dGVzdA==", "file_name": "one.json"},
+                                 {"content_base64": "dGVzdA==", "file_name": "two.png", "inline_only": True},
+                                 {"content_base64": "dGVzdA==", "file_name": "three.json"},
+                             ])
+        self.assertEqual(uploaded["revision"], 2)
+        self.assertEqual(len(uploaded["attachments"]), 3)
+        self.assertEqual(len(self.ado.blobs), 3)
+        self.assertEqual(len(self.ado.items[100]["relations"]), 2)
+        patches = [json.loads(req.data) for method, _, req in self.ado.calls if method == "PATCH"]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0][0], {"op": "test", "path": "/rev", "value": 1})
+        self.assertEqual(len(patches[0]), 3)
+        for attachment in uploaded["attachments"]:
+            self.assertIn(attachment["attachment_id"], attachment["image_html"])
+
+    def test_batch_inline_upload_revision_and_prevalidation(self):
+        attachment = {"content_base64": "dGVzdA==", "file_name": "one.png", "inline_only": True}
+        for files, revision in (([attachment, {**attachment, "content_base64": "invalid"}], 1),
+                                ([attachment], 99)):
+            with self.subTest(files=files, revision=revision), self.assertRaises(reports.ReportError):
+                self.call("upload_test_report_attachments", report_id=100,
+                          expected_revision=revision, attachments=files)
+        self.assertEqual(self.ado.blobs, {})
+        result = self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                           attachments=[attachment, attachment])
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.ado.calls))
+
+    def test_batch_upload_conflict_keeps_all_uploaded_handles(self):
+        self.ado.fail_link = True
+        with self.assertRaises(reports.ReportError) as caught:
+            self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                      attachments=[{"content_base64": "dGVzdA==", "file_name": name}
+                                   for name in ("one.json", "two.json")])
+        self.assertEqual({row["attachment_id"] for row in caught.exception.details["uploaded"]},
+                         set(self.ado.blobs))
+        self.assertEqual(len(self.ado.blobs), 2)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+
+    def test_batch_upload_stops_at_failed_transfer_with_recovery_handles(self):
+        original = self.ado.__call__
+
+        def fail_second(request, timeout):
+            if request.get_method() == "POST" and len(self.ado.blobs) == 1:
+                raise urllib.error.URLError("disconnected")
+            return original(request, timeout)
+
+        with patch("urllib.request.urlopen", side_effect=fail_second):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                          attachments=[{"content_base64": "dGVzdA==", "file_name": name}
+                                       for name in ("one.json", "two.json", "three.json")])
+        self.assertEqual(caught.exception.details["failed_index"], 1)
+        self.assertEqual(len(caught.exception.details["uploaded"]), 1)
+        self.assertEqual(len(self.ado.blobs), 1)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+
+    def test_batch_inline_upload_detects_concurrent_edit_without_losing_handles(self):
+        original = self.ado.__call__
+
+        def concurrent_edit(request, timeout):
+            response = original(request, timeout)
+            if request.get_method() == "POST" and len(self.ado.blobs) == 2:
+                self.ado.items[100]["rev"] += 1
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=concurrent_edit):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                          attachments=[{"content_base64": "dGVzdA==", "file_name": name,
+                                        "inline_only": True} for name in ("one.png", "two.png")])
+        self.assertEqual(len(caught.exception.details["uploaded"]), 2)
+        self.assertTrue(caught.exception.details["upload_accepted"])
+        self.assertEqual(self.ado.items[100]["relations"], [])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.ado.calls))
+
+    def test_batch_unlink_removes_descending_indices_and_preserves_unselected_relations(self):
+        uploaded = self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                             attachments=[{"content_base64": "dGVzdA==", "file_name": name}
+                                          for name in ("one.json", "two.json", "three.json")])
+        ids = [row["attachment_id"] for row in uploaded["attachments"]]
+        for selected, revision in (([ids[0], str(uuid.uuid4())], 2),
+                                   ([ids[0], ids[0].upper()], 2), ([ids[0]], 1)):
+            with self.subTest(selected=selected), self.assertRaises(reports.ReportError):
+                self.call("unlink_test_report_attachments", report_id=100,
+                          expected_revision=revision, attachment_ids=selected)
+        self.ado.calls.clear()
+        result = self.call("unlink_test_report_attachments", report_id=100, expected_revision=2,
+                           attachment_ids=[ids[0], ids[2]])
+        self.assertEqual(result["revision"], 3)
+        self.assertEqual(len(self.ado.blobs), 3)
+        self.assertEqual(reports._attachment_id(self.ado.items[100]["relations"][0]["url"]), ids[1])
+        patches = [json.loads(req.data) for method, _, req in self.ado.calls if method == "PATCH"]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual([op["path"] for op in patches[0][1:]], ["/relations/2", "/relations/0"])
+
+    def test_batch_download_and_permanent_delete_partial_failure(self):
+        uploaded = self.call("upload_test_report_attachments", report_id=100, expected_revision=1,
+                             attachments=[{"content_base64": "dGVzdA==", "file_name": name}
+                                          for name in ("one.json", "two.json", "three.json")])
+        ids = [row["attachment_id"] for row in uploaded["attachments"]]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("one.json", "two.json")]
+            result = self.call("download_test_report_attachments", report_id=100, attachments=[
+                {"attachment_id": attachment_id, "destination_path": str(path)}
+                for attachment_id, path in zip(ids, paths)
+            ])
+            self.assertEqual(len(result["attachments"]), 2)
+            self.assertEqual([path.read_bytes() for path in paths], [b"test", b"test"])
+        with self.assertRaises(reports.ReportError) as caught:
+            self.call("download_test_report_attachments", report_id=100, attachments=[
+                {"attachment_id": ids[0]}, {"attachment_id": str(uuid.uuid4())},
+            ])
+        self.assertEqual(caught.exception.details["failed_index"], 1)
+        self.assertEqual(caught.exception.details["completed"][0]["content_base64"], "dGVzdA==")
+        for revision, selected in ((1, ids), (2, [ids[0], str(uuid.uuid4())])):
+            with self.assertRaises(reports.ReportError):
+                self.call("delete_test_report_attachments", report_id=100,
+                          expected_revision=revision, attachment_ids=selected)
+        self.assertEqual(len(self.ado.blobs), 3)
+        original = self.ado.__call__
+
+        def fail_second(request, timeout):
+            if request.get_method() == "DELETE" and ids[1] in request.full_url:
+                raise urllib.error.HTTPError(request.full_url, 403, "denied", {}, io.BytesIO())
+            return original(request, timeout)
+
+        with patch("urllib.request.urlopen", side_effect=fail_second):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("delete_test_report_attachments", report_id=100,
+                          expected_revision=2, attachment_ids=ids)
+        self.assertEqual(caught.exception.details["failed_index"], 1)
+        self.assertEqual(caught.exception.details["completed"][0]["revision"], 3)
+        self.assertEqual(set(self.ado.blobs), set(ids[1:]))
+        result = self.call("delete_test_report_attachments", report_id=100,
+                           expected_revision=3, attachment_ids=ids[1:])
+        self.assertEqual(result["revision"], 5)
+        self.assertEqual(self.ado.blobs, {})
+        self.assertEqual(len(result["attachments"]), 2)
+
+    def test_concise_mutations_keep_revision_and_verification_without_large_bodies(self):
+        full = self.call("edit_test_evidence", report_id=100, expected_revision=1, html="x" * 10000)
+        concise = self.call("edit_test_evidence", report_id=100, expected_revision=2,
+                            html="<p>More</p>", response_mode="concise")
+        self.assertEqual(concise["report_id"], 100)
+        self.assertEqual(concise["revision"], 3)
+        self.assertNotIn("html", concise)
+        self.assertLess(len(json.dumps(concise)), len(json.dumps(full)) / 10)
+        steps = self.call("edit_test_steps", report_id=100, expected_revision=3,
+                          response_mode="concise", operations=[{"op": "delete", "step_id": 7}])
+        self.assertNotIn("steps", steps)
+        self.assertEqual(steps["operations_applied"], 1)
+        original = self.ado.__call__
+
+        def changed_content(request, timeout):
+            response = original(request, timeout)
+            if request.get_method() == "PATCH":
+                self.ado.items[100]["fields"]["System.Description"] = "Unexpected"
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=changed_content):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("edit_test_evidence", report_id=100, expected_revision=4,
+                          html="<p>Requested</p>", response_mode="concise")
+        self.assertTrue(caught.exception.details["update_accepted"])
+
+    def test_batch_schemas_provider_failures_and_audit_redaction(self):
+        for name, kwargs in (
+            ("upload_test_report_attachments", {"expected_revision": 1, "attachments": []}),
+            ("upload_test_report_attachments", {"expected_revision": 1, "attachments": [{
+                "source_path": "C:\\image.png", "content_base64": "PRIVATE", "file_name": "one.png",
+            }]}),
+            ("unlink_test_report_attachments", {"expected_revision": 1,
+                                               "attachment_ids": [str(uuid.uuid4())] * 21}),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.call(name, report_id=100, **kwargs)
+        with patch.object(settings, "_selection", dict.fromkeys(settings.SOURCES, "GitHub")):
+            for name, kwargs in (
+                ("upload_test_report_attachments", {"expected_revision": 1, "attachments": [{
+                    "content_base64": "dGVzdA==", "file_name": "one.png",
+                }]}),
+                ("download_test_report_attachments", {"attachments": [{"attachment_id": str(uuid.uuid4())}]}),
+                ("unlink_test_report_attachments", {"expected_revision": 1, "attachment_ids": [str(uuid.uuid4())]}),
+                ("delete_test_report_attachments", {"expected_revision": 1, "attachment_ids": [str(uuid.uuid4())]}),
+            ):
+                with self.subTest(name=name), self.assertRaises(data_sources.SourceUnavailableError):
+                    self.call(name, report_id=100, **kwargs)
+        payload = audit_payload({"attachments": [{"file_name": "one.png", "content_base64": "PRIVATE"}],
+                                 "response_mode": "concise"})
+        self.assertEqual(payload["attachments"][0]["file_name"], "one.png")
+        self.assertEqual(payload["response_mode"], "concise")
+        self.assertNotIn("PRIVATE", json.dumps(payload))
+        self.assertEqual(self.ado.calls, [])
+
+    def test_service_batch_concise_handles_and_auditing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = McpService(AuditHistory(directory))
+            result = asyncio.run(service._call("upload_test_report_attachments", {
+                "report_id": 100, "expected_revision": 1, "reason": "Publish artifacts",
+                "response_mode": "concise", "attachments": [{
+                    "content_base64": "UFJJVkFURQ==", "file_name": "one.json",
+                }, {"content_base64": "UFJJVkFURQ==", "file_name": "two.json"}],
+            }, "test client"))
+            self.assertFalse(result.isError, result)
+            payload = result.structuredContent
+            self.assertEqual(payload["revision"], 2)
+            self.assertEqual(len(payload["attachments"]), 2)
+            self.assertTrue(all("image_html" in row for row in payload["attachments"]))
+            deleted = asyncio.run(service._call("delete_test_report_attachments", {
+                "report_id": 100, "expected_revision": 2, "reason": "Remove artifacts",
+                "response_mode": "concise",
+                "attachment_ids": [row["attachment_id"] for row in payload["attachments"]],
+            }, "test client"))
+            self.assertFalse(deleted.isError, deleted)
+            self.assertEqual(deleted.structuredContent["revision"], 4)
+            self.assertTrue(all("note" not in row and "title" not in row
+                                for row in deleted.structuredContent["attachments"]))
+            log = service.history.events()
+            self.assertEqual(len(log), 2)
+            self.assertNotIn("UFJJVkFURQ==", json.dumps(log))
+            self.assertEqual(log[0]["payload"]["attachments"][0]["file_name"], "one.json")
+            self.assertTrue(all(row["outcome"] == "ok" for row in log))
 
     def test_attachment_limit_accepts_boundary_and_rejects_larger_upload_and_download(self):
         with patch.object(reports, "MAX_ATTACHMENT_BYTES", 4):

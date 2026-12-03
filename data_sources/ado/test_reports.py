@@ -439,8 +439,7 @@ def download_test_report_attachment(report_id, attachment_id, destination_path=N
     return {**result, "destination_path": str(path)}
 
 
-def upload_test_report_attachment(report_id, expected_revision, source_path=None,
-                                  content_base64=None, file_name=None, inline_only=False):
+def _upload_content(source_path=None, content_base64=None, file_name=None, inline_only=False):
     if (source_path is None) == (content_base64 is None):
         raise ReportError("Supply exactly one of source_path and content_base64.")
     if source_path is not None:
@@ -462,10 +461,10 @@ def upload_test_report_attachment(report_id, expected_revision, source_path=None
         raise ReportError("A plain attachment file_name is required.")
     if len(data) > MAX_ATTACHMENT_BYTES:
         raise ReportError("Attachment exceeds the 8 MiB transfer limit.")
-    client = _Client()
-    item = client.item(report_id)
-    if item["rev"] != expected_revision:
-        raise ReportError("The report changed; read it again before uploading.")
+    return data, file_name, inline_only
+
+
+def _upload_attachment(client, data, file_name, inline_only):
     uploaded = client.request("POST", f"attachments?fileName={urllib.parse.quote(file_name, safe='')}", data)
     try:
         attachment_id = _attachment_id(uploaded.get("url", ""))
@@ -478,44 +477,140 @@ def upload_test_report_attachment(report_id, expected_revision, source_path=None
         f"{client.base}/attachments/{attachment_id}"
         f"?fileName={urllib.parse.quote(file_name, safe='')}"
     )
-    try:
-        saved = client.item(report_id) if inline_only else client.patch(item, expected_revision, [{
-            "op": "add", "path": "/relations/-",
-            "value": {"rel": "AttachedFile", "url": url,
-                      "attributes": {"name": file_name,
-                                     "comment": "Uploaded through Feature Manager MCP"}},
-        }])
-        if inline_only:
-            if saved["rev"] != expected_revision:
-                raise ReportError("The report changed while the inline image was uploading.")
-        else:
-            linked = client.attachment(saved, attachment_id)
-            if linked["name"] != file_name:
-                raise ReportError("The attachment was linked but its filename was not saved.")
-    except ReportError as error:
-        raise ReportError(
-            "Attachment uploaded, but report linking or revision verification failed. Do not upload again; inspect the report.",
-            attachment_id=attachment_id, attachment_url=url, upload_accepted=True,
-        ) from error
-    return {**client.summary(saved), "attachment_id": attachment_id,
+    return {"attachment_id": attachment_id,
             "name": file_name, "url": url, "size_bytes": len(data), "inline_only": inline_only,
             "image_html": f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(file_name, quote=True)}">'}
 
 
-def unlink_test_report_attachment(report_id, attachment_id, expected_revision):
+def upload_test_report_attachment(report_id, expected_revision, source_path=None,
+                                  content_base64=None, file_name=None, inline_only=False):
+    try:
+        result = upload_test_report_attachments(report_id, expected_revision, [{
+            "source_path": source_path, "content_base64": content_base64,
+            "file_name": file_name, "inline_only": inline_only,
+        }])
+    except ReportError as error:
+        uploaded = error.details.get("uploaded", [])
+        if uploaded:
+            raise ReportError(
+                str(error), **error.details, attachment_id=uploaded[0]["attachment_id"],
+                attachment_url=uploaded[0]["url"],
+            ) from error
+        raise
+    return {key: value for key, value in result.items() if key != "attachments"} | result["attachments"][0]
+
+
+def upload_test_report_attachments(report_id, expected_revision, attachments):
+    contents = [_upload_content(**attachment) for attachment in attachments]
     client = _Client()
     item = client.item(report_id)
-    attachment = client.attachment(item, attachment_id)
+    if item["rev"] != expected_revision:
+        raise ReportError("The report changed; read it again before uploading.")
+    uploaded = []
+    failed_index = 0
+    try:
+        for failed_index, (data, file_name, inline_only) in enumerate(contents):
+            uploaded.append(_upload_attachment(client, data, file_name, inline_only))
+    except ReportError as error:
+        raise ReportError(
+            "Attachment batch upload stopped. Inspect uploaded files and the failed upload before retrying.",
+            **{**error.details, "report_id": report_id, "uploaded": uploaded,
+               "failed_index": failed_index, "cause": str(error),
+               **({"upload_accepted": True} if uploaded else {})},
+        ) from error
+    operations = [{
+        "op": "add", "path": "/relations/-",
+        "value": {"rel": "AttachedFile", "url": attachment["url"],
+                  "attributes": {"name": attachment["name"],
+                                 "comment": "Uploaded through Feature Manager MCP"}},
+    } for attachment in uploaded if not attachment["inline_only"]]
+    try:
+        saved = client.patch(item, expected_revision, operations) if operations else client.item(report_id)
+        if not operations:
+            if saved["rev"] != expected_revision:
+                raise ReportError("The report changed while the inline image was uploading.")
+        for attachment in uploaded:
+            if (not attachment["inline_only"]
+                    and client.attachment(saved, attachment["attachment_id"])["name"] != attachment["name"]):
+                raise ReportError("The attachment was linked but its filename was not saved.")
+    except ReportError as error:
+        raise ReportError(
+            "Attachments uploaded, but report linking or revision verification failed. Do not upload again; inspect the report.",
+            **{**error.details, "report_id": report_id, "uploaded": uploaded, "upload_accepted": True},
+        ) from error
+    return {**client.summary(saved), "attachments": uploaded}
+
+
+def download_test_report_attachments(report_id, attachments):
+    completed = []
+    for index, attachment in enumerate(attachments):
+        try:
+            completed.append(download_test_report_attachment(report_id, **attachment))
+        except ReportError as error:
+            raise ReportError(
+                "Attachment download batch stopped. Completed files were not rolled back.",
+                **{**error.details, "report_id": report_id, "completed": completed,
+                   "failed_index": index, "cause": str(error)},
+            ) from error
+    return {"report_id": report_id, "attachments": completed}
+
+
+def unlink_test_report_attachment(report_id, attachment_id, expected_revision):
+    result = unlink_test_report_attachments(report_id, [attachment_id], expected_revision)
+    return {key: value for key, value in result.items() if key != "attachment_ids"} | {
+        "attachment_id": result["attachment_ids"][0],
+    }
+
+
+def _batch_attachment_ids(attachment_ids):
+    normalized = [str(uuid.UUID(value)) for value in attachment_ids]
+    if len(set(normalized)) != len(normalized):
+        raise ReportError("Duplicate attachment IDs are not allowed.")
+    return normalized
+
+
+def unlink_test_report_attachments(report_id, attachment_ids, expected_revision):
+    attachment_ids = _batch_attachment_ids(attachment_ids)
+    client = _Client()
+    item = client.item(report_id)
+    attachments = [entry for entry in client.attachments(item)
+                   if entry["attachment_id"] in attachment_ids]
+    if {entry["attachment_id"] for entry in attachments} != set(attachment_ids):
+        raise ReportError("An attachment is not linked to this report.")
     saved = client.patch(item, expected_revision, [{
         "op": "remove", "path": f"/relations/{attachment['_relation_index']}",
-    }])
-    if any(entry["attachment_id"] == attachment["attachment_id"]
+    } for attachment in sorted(attachments, key=lambda entry: entry["_relation_index"], reverse=True)])
+    if any(entry["attachment_id"] in attachment_ids
            for entry in client.attachments(saved)):
         raise ReportError("Attachment removal could not be verified.", report_id=report_id,
                           update_accepted=True, revision=saved["rev"])
-    return {**client.summary(saved), "attachment_id": attachment["attachment_id"],
+    return {**client.summary(saved), "attachment_ids": attachment_ids,
             "removed_from_report": True,
             "note": "The attachment relation was removed; evidence HTML and the stored ADO blob were not deleted."}
+
+
+def delete_test_report_attachments(report_id, attachment_ids, expected_revision):
+    attachment_ids = _batch_attachment_ids(attachment_ids)
+    client = _Client()
+    item = client.item(report_id)
+    if item["rev"] != expected_revision:
+        raise ReportError("The report changed; read it again before permanently deleting attachments.")
+    for attachment_id in attachment_ids:
+        client.attachment(item, attachment_id, include_inline=True)
+    completed = []
+    revision = expected_revision
+    for index, attachment_id in enumerate(attachment_ids):
+        try:
+            result = delete_test_report_attachment(report_id, attachment_id, revision)
+        except ReportError as error:
+            raise ReportError(
+                "Permanent deletion batch stopped. Completed deletions cannot be undone; inspect before retrying.",
+                **{**error.details, "report_id": report_id, "completed": completed,
+                   "failed_index": index, "attachment_id": attachment_id, "cause": str(error)},
+            ) from error
+        completed.append(result)
+        revision = result["revision"]
+    return {**client.summary(item), "revision": revision, "attachments": completed}
 
 
 def delete_test_report_attachment(report_id, attachment_id, expected_revision):

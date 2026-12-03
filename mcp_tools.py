@@ -15,6 +15,20 @@ _TEXT = {"type": "string"}
 _PATH = {"type": "string", "minLength": 1,
          "description": "Absolute local path on the Feature Manager computer."}
 _ATTACHMENT_ID = {"type": "string", "format": "uuid"}
+_UPLOAD_PROPERTIES = {
+    "source_path": _PATH,
+    "content_base64": {"type": "string", "maxLength": 11184812},
+    "file_name": {"type": "string", "minLength": 1, "maxLength": 255},
+    "inline_only": {"type": "boolean", "default": False},
+}
+_UPLOAD_SOURCE = [
+    {"required": ["source_path"], "not": {"required": ["content_base64"]}},
+    {"required": ["content_base64", "file_name"], "not": {"required": ["source_path"]}},
+]
+_ATTACHMENT_IDS = {
+    "type": "array", "minItems": 1, "maxItems": 20,
+    "uniqueItems": True, "items": _ATTACHMENT_ID,
+}
 _STEP_OPERATION = {
     "type": "object",
     "properties": {
@@ -120,7 +134,55 @@ _TOOLS = {
         {"report_id": _ID, "attachment_id": _ATTACHMENT_ID, "expected_revision": _ID},
         ["report_id", "attachment_id", "expected_revision"], False,
     ),
+    Action.UPLOAD_TEST_REPORT_ATTACHMENTS: (
+        "Upload 1-20 files (8 MiB each) using one expected_revision and one guarded link patch. "
+        "Each attachment accepts source_path OR content_base64 plus file_name, and optional inline_only. "
+        "Inline-only files do not change the report revision or embed automatically; append returned image_html. "
+        "On failure inspect uploaded handles in error details; never blindly repeat a batch.",
+        {"report_id": _ID, "expected_revision": _ID,
+         "attachments": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
+             "type": "object", "properties": _UPLOAD_PROPERTIES,
+             "additionalProperties": False, "oneOf": _UPLOAD_SOURCE,
+         }}},
+        ["report_id", "expected_revision", "attachments"], False,
+    ),
+    Action.DOWNLOAD_TEST_REPORT_ATTACHMENTS: (
+        "Download 1-20 linked attachments or inline evidence images, 8 MiB each. "
+        "Each entry requires attachment_id; prefer destination_path to avoid base64. Never overwrites. "
+        "Stops on failure and returns completed downloads in error details.",
+        {"report_id": _ID, "attachments": {
+            "type": "array", "minItems": 1, "maxItems": 20, "items": {
+                "type": "object", "properties": {
+                    "attachment_id": _ATTACHMENT_ID, "destination_path": _PATH,
+                }, "required": ["attachment_id"], "additionalProperties": False,
+            }}},
+        ["report_id", "attachments"], False,
+    ),
+    Action.UNLINK_TEST_REPORT_ATTACHMENTS: (
+        "Unlink 1-20 attachment IDs in one revision-guarded patch. Preserves ADO files and evidence HTML.",
+        {"report_id": _ID, "expected_revision": _ID, "attachment_ids": _ATTACHMENT_IDS},
+        ["report_id", "expected_revision", "attachment_ids"], False,
+    ),
+    Action.DELETE_TEST_REPORT_ATTACHMENTS: (
+        "IRREVERSIBLY destroy 1-20 uploaded ADO files, breaking all references including other work items. "
+        "Prevalidates membership and revision, then deletes sequentially, chaining verified report revisions. "
+        "ADO cannot atomically guard deletion. Stops on failure with completed results; never retry blindly.",
+        {"report_id": _ID, "expected_revision": _ID, "attachment_ids": _ATTACHMENT_IDS},
+        ["report_id", "expected_revision", "attachment_ids"], False,
+    ),
 }
+
+_CONCISE_ACTIONS = {
+    action for action, (_, _, _, read_only) in _TOOLS.items()
+    if not read_only and action not in (
+        Action.DOWNLOAD_TEST_REPORT_ATTACHMENT, Action.DOWNLOAD_TEST_REPORT_ATTACHMENTS,
+    )
+}
+for _action in _CONCISE_ACTIONS:
+    _TOOLS[_action][1]["response_mode"] = {
+        "enum": ["full", "concise"], "default": "full",
+        "description": "Concise omits saved HTML/step bodies and repeated metadata; verification is unchanged.",
+    }
 
 
 def _schema(properties, required):
@@ -135,10 +197,7 @@ def _schema(properties, required):
         "additionalProperties": False,
     }
     if "content_base64" in properties:
-        schema["oneOf"] = [
-            {"required": ["source_path"], "not": {"required": ["content_base64"]}},
-            {"required": ["content_base64", "file_name"], "not": {"required": ["source_path"]}},
-        ]
+        schema["oneOf"] = _UPLOAD_SOURCE
     return schema
 
 
@@ -152,12 +211,22 @@ def tool_definitions():
                 readOnlyHint=read_only,
                 destructiveHint=action in (Action.EDIT_TEST_STEPS, Action.EDIT_TEST_EVIDENCE,
                                           Action.UNLINK_TEST_REPORT_ATTACHMENT,
-                                          Action.DELETE_TEST_REPORT_ATTACHMENT),
+                                          Action.DELETE_TEST_REPORT_ATTACHMENT,
+                                          Action.UNLINK_TEST_REPORT_ATTACHMENTS,
+                                          Action.DELETE_TEST_REPORT_ATTACHMENTS),
                 idempotentHint=read_only, openWorldHint=True,
             ),
         )
         for action, (description, properties, required, read_only) in _TOOLS.items()
     ]
+
+
+def _concise_result(result):
+    compact = {key: value for key, value in result.items()
+               if key not in ("html", "steps", "title", "note")}
+    if "attachments" in compact:
+        compact["attachments"] = [_concise_result(entry) for entry in compact["attachments"]]
+    return compact
 
 
 def execute_tool(name, arguments):
@@ -176,6 +245,7 @@ def execute_tool(name, arguments):
     if not arguments["reason"].strip():
         raise InvalidToolInput("A non-empty text reason is required.")
     kwargs = {key: value for key, value in arguments.items() if key != "reason"}
+    response_mode = kwargs.pop("response_mode", "full")
     if action == Action.GET_PBI_DETAILS:
         ok, data = pbi.fetch_work_item(kwargs["pbi_id"])
         if not ok:
@@ -184,4 +254,9 @@ def execute_tool(name, arguments):
                 "credentials, permissions and work-item ID in Feature Manager."
             )
         return {key: data[key] for key in ("id", "title", "description")}
-    return getattr(data_sources.strategy("board"), action.value)(**kwargs)
+    result = getattr(data_sources.strategy("board"), action.value)(**kwargs)
+    if response_mode == "concise":
+        result = _concise_result(result)
+        if action == Action.EDIT_TEST_STEPS:
+            result["operations_applied"] = len(kwargs["operations"])
+    return result

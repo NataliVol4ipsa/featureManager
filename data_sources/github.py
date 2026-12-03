@@ -55,6 +55,22 @@ class GitHubBoard(BoardSource):
         raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
 
     @staticmethod
+    def upload_test_report_attachments(report_id, expected_revision, attachments):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def download_test_report_attachments(report_id, attachments):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def unlink_test_report_attachments(report_id, attachment_ids, expected_revision):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def delete_test_report_attachments(report_id, attachment_ids, expected_revision):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
     def pr_completion_options(transition_work_items):
         if transition_work_items:
             return False, data_sources.unsupported("board")

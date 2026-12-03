@@ -29,8 +29,22 @@ explicitly unsupported.
 | `upload_test_report_attachment` | `report_id`, `expected_revision`, `source_path` OR `content_base64` plus `file_name`, optional `inline_only` | Revision, attachment URL, ID, `image_html`, `inline_only` |
 | `unlink_test_report_attachment` | `report_id`, `attachment_id`, `expected_revision` | Saved revision; removes only the Attachments-tab link |
 | `delete_test_report_attachment` | `report_id`, `attachment_id`, `expected_revision` | Permanent file deletion confirmation, revision, affected work items |
+| `upload_test_report_attachments` | `report_id`, `expected_revision`, `attachments` | One saved revision and ordered upload handles |
+| `download_test_report_attachments` | `report_id`, `attachments` | Ordered download results |
+| `unlink_test_report_attachments` | `report_id`, `attachment_ids`, `expected_revision` | One saved revision and unlinked IDs |
+| `delete_test_report_attachments` | `report_id`, `attachment_ids`, `expected_revision` | Final revision and ordered permanent-deletion results |
 
 IDs and revisions are positive integers; attachment IDs are UUIDs.
+
+### Concise mutation responses
+
+Mutations accept optional `response_mode: "concise"`; the default `"full"`
+preserves existing responses. Concise mode omits saved `html`, the `steps`
+table, title and explanatory notes. Step edits return `operations_applied`.
+Report ID, saved revision, URLs and upload handles (including `image_html`)
+remain available for the next operation. Reads and downloads do not accept
+this option. Verification still runs in full; conflicts and partial failures
+are never suppressed or shortened.
 
 ### Creation and discovery
 
@@ -132,6 +146,57 @@ the MCP client's computer.
   Permanent deletion uses ADO API `7.2-preview.4`, requires appropriate
   permanent-deletion permissions and the documented `vso.work_full` scope.
   See [ADO attachment deletion](https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/attachments/delete?view=azure-devops-rest-7.2).
+
+### Multi-attachment batches
+
+The plural attachment tools accept **1-20 files per call**, all for one report.
+The 8 MiB limit still applies per file. The MCP request-body limit remains
+16 MiB total: prefer local paths for batches instead of large base64 payloads.
+
+Upload example:
+
+```json
+{
+  "report_id": 123,
+  "expected_revision": 5,
+  "reason": "Publish verified test artifacts",
+  "response_mode": "concise",
+  "attachments": [
+    {"source_path": "D:\\evidence\\screen.png", "inline_only": true},
+    {"source_path": "D:\\evidence\\results.json"}
+  ]
+}
+```
+
+- `upload_test_report_attachments`: each entry accepts the same source,
+  filename and `inline_only` options as a single upload. All local content is
+  validated before uploading. Files upload sequentially, then all non-inline
+  files are linked in **one revision-guarded patch**. An all-inline batch
+  verifies that the revision is unchanged and makes no patch. Upload does
+  not embed evidence automatically; append the returned `image_html` values.
+  Results are in `attachments`, in input order.
+- `unlink_test_report_attachments`: pass `attachment_ids`. All selected links
+  are removed in **one revision-guarded patch**, preserving other relations,
+  files and evidence HTML. Duplicate IDs are rejected, including differently
+  cased UUIDs.
+- `download_test_report_attachments`: each entry contains `attachment_id` and
+  optional `destination_path`. Downloads run in order, never overwrite files,
+  and return `attachments`. No revision is required; this is not a report
+  snapshot transaction.
+- `delete_test_report_attachments`: pass `attachment_ids`. All IDs and the
+  initial revision are checked before any deletion. Files are permanently
+  deleted sequentially, using each verified result's revision for the next
+  preflight check. This is **not atomic**: ADO cannot revision-guard attachment
+  deletion, and other work items' references may also be destroyed.
+
+Batches stop at the first failure without rollback or automatic retries.
+Errors include a zero-based `failed_index` for a failed transfer/deletion.
+Upload errors retain `uploaded` handles for every confirmed file, even if the
+final link patch fails; an interrupted upload may also have succeeded without
+returning a handle. Download and permanent-delete errors retain `completed`
+results. The failing operation's accepted/uncertain status is preserved.
+Inspect the report and these results before retrying; do not re-upload or
+re-delete the entire batch blindly.
 
 ## Concurrency, failures and audit
 

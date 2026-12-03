@@ -64,6 +64,26 @@ class BoardSource(ABC):
 
     @staticmethod
     @abstractmethod
+    def upload_test_report_attachments(report_id, expected_revision, attachments):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def download_test_report_attachments(report_id, attachments):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def unlink_test_report_attachments(report_id, attachment_ids, expected_revision):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def delete_test_report_attachments(report_id, attachment_ids, expected_revision):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
     def pr_completion_options(transition_work_items):
         """Return (ok, options_or_error) for board transitions on PR completion."""
         raise NotImplementedError
