@@ -22,6 +22,7 @@ class Action(StrEnum):
     LIST_TEST_REPORT_ATTACHMENTS = "list_test_report_attachments"
     DOWNLOAD_TEST_REPORT_ATTACHMENT = "download_test_report_attachment"
     UPLOAD_TEST_REPORT_ATTACHMENT = "upload_test_report_attachment"
+    UNLINK_TEST_REPORT_ATTACHMENT = "unlink_test_report_attachment"
     DELETE_TEST_REPORT_ATTACHMENT = "delete_test_report_attachment"
 
 
@@ -35,7 +36,7 @@ def audit_payload(arguments):
     metadata = {
         "pbi_id", "report_id", "expected_revision", "attachment_id", "mode",
         "source_path", "destination_path", "file_name", "op", "step_id",
-        "after_step_id",
+        "after_step_id", "inline_only",
     }
     result = {}
     for key, value in arguments.items():

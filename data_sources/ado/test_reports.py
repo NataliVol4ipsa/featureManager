@@ -62,6 +62,20 @@ def _html_matches(actual, expected):
     return _HtmlSignature(actual).tokens == _HtmlSignature(expected).tokens
 
 
+class _ImageSources(HTMLParser):
+    def __init__(self, value):
+        super().__init__(convert_charrefs=True)
+        self.urls = []
+        self.feed(value)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            source = dict(attrs).get("src")
+            if source:
+                self.urls.append(source)
+
+
 def _evidence(item):
     format_name = item.get("multilineFieldsFormat", {}).get("System.Description", "html")
     if format_name.lower() != "html":
@@ -170,9 +184,9 @@ class _Client:
             raise ReportError("ADO authentication is unavailable. Check Feature Manager's credentials.")
         self.base = f"{self.organization}/{urllib.parse.quote(self.project, safe='')}/_apis/wit"
 
-    def request(self, method, path, body=None, raw=False):
+    def request(self, method, path, body=None, raw=False, api_version="7.1"):
         url = f"{self.base}/{path}"
-        url += ("&" if "?" in url else "?") + "api-version=7.1"
+        url += ("&" if "?" in url else "?") + f"api-version={api_version}"
         data = body if isinstance(body, bytes) else (
             json.dumps(body).encode("utf-8") if body is not None else None
         )
@@ -259,12 +273,22 @@ class _Client:
             })
         return result
 
-    def attachment(self, item, attachment_id):
+    def attachment(self, item, attachment_id, include_inline=False):
         normalized = str(uuid.UUID(attachment_id))
         attachment = next((entry for entry in self.attachments(item)
                            if entry["attachment_id"] == normalized), None)
+        if attachment is None and include_inline:
+            for url in _ImageSources(_evidence(item)).urls:
+                if (url.startswith(self.organization + "/")
+                        and "/_apis/wit/attachments/" in urllib.parse.urlsplit(url).path.lower()
+                        and _attachment_id(url) == normalized):
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                    return {"attachment_id": normalized,
+                            "name": query.get("fileName", [normalized])[0],
+                            "url": f"{self.base}/attachments/{normalized}"}
         if attachment is None:
-            raise ReportError("The attachment is not linked to this report.")
+            raise ReportError("The attachment is not linked to this report"
+                              + (" or referenced by an inline evidence image." if include_inline else "."))
         return attachment
 
 
@@ -391,7 +415,7 @@ def list_test_report_attachments(report_id):
 def download_test_report_attachment(report_id, attachment_id, destination_path=None):
     client = _Client()
     item = client.item(report_id)
-    attachment = client.attachment(item, attachment_id)
+    attachment = client.attachment(item, attachment_id, include_inline=True)
     data = client.request("GET", f"attachments/{attachment['attachment_id']}", raw=True)
     result = {"report_id": report_id, "attachment_id": attachment["attachment_id"],
               "name": attachment["name"], "size_bytes": len(data)}
@@ -416,7 +440,7 @@ def download_test_report_attachment(report_id, attachment_id, destination_path=N
 
 
 def upload_test_report_attachment(report_id, expected_revision, source_path=None,
-                                  content_base64=None, file_name=None):
+                                  content_base64=None, file_name=None, inline_only=False):
     if (source_path is None) == (content_base64 is None):
         raise ReportError("Supply exactly one of source_path and content_base64.")
     if source_path is not None:
@@ -455,26 +479,30 @@ def upload_test_report_attachment(report_id, expected_revision, source_path=None
         f"?fileName={urllib.parse.quote(file_name, safe='')}"
     )
     try:
-        saved = client.patch(item, expected_revision, [{
+        saved = client.item(report_id) if inline_only else client.patch(item, expected_revision, [{
             "op": "add", "path": "/relations/-",
             "value": {"rel": "AttachedFile", "url": url,
                       "attributes": {"name": file_name,
                                      "comment": "Uploaded through Feature Manager MCP"}},
         }])
-        linked = client.attachment(saved, attachment_id)
-        if linked["name"] != file_name:
-            raise ReportError("The attachment was linked but its filename was not saved.")
+        if inline_only:
+            if saved["rev"] != expected_revision:
+                raise ReportError("The report changed while the inline image was uploading.")
+        else:
+            linked = client.attachment(saved, attachment_id)
+            if linked["name"] != file_name:
+                raise ReportError("The attachment was linked but its filename was not saved.")
     except ReportError as error:
         raise ReportError(
-            "Attachment uploaded, but linking or verification failed. Do not upload again; inspect the report.",
+            "Attachment uploaded, but report linking or revision verification failed. Do not upload again; inspect the report.",
             attachment_id=attachment_id, attachment_url=url, upload_accepted=True,
         ) from error
     return {**client.summary(saved), "attachment_id": attachment_id,
-            "name": file_name, "url": url, "size_bytes": len(data),
+            "name": file_name, "url": url, "size_bytes": len(data), "inline_only": inline_only,
             "image_html": f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(file_name, quote=True)}">'}
 
 
-def delete_test_report_attachment(report_id, attachment_id, expected_revision):
+def unlink_test_report_attachment(report_id, attachment_id, expected_revision):
     client = _Client()
     item = client.item(report_id)
     attachment = client.attachment(item, attachment_id)
@@ -488,3 +516,34 @@ def delete_test_report_attachment(report_id, attachment_id, expected_revision):
     return {**client.summary(saved), "attachment_id": attachment["attachment_id"],
             "removed_from_report": True,
             "note": "The attachment relation was removed; evidence HTML and the stored ADO blob were not deleted."}
+
+
+def delete_test_report_attachment(report_id, attachment_id, expected_revision):
+    client = _Client()
+    item = client.item(report_id)
+    if item["rev"] != expected_revision:
+        raise ReportError("The report changed; read it again before permanently deleting the attachment.")
+    attachment = client.attachment(item, attachment_id, include_inline=True)
+    attachment_id = attachment["attachment_id"]
+    destroyed = client.request("DELETE", f"attachments/{attachment_id}",
+                               api_version="7.2-preview.4")
+    try:
+        if destroyed.get("attachment", {}).get("id") != attachment_id:
+            raise ReportError("ADO did not confirm the expected attachment ID.")
+        try:
+            client.request("GET", f"attachments/{attachment_id}", raw=True)
+        except ReportError as error:
+            if error.details.get("http_status") != 404:
+                raise
+        else:
+            raise ReportError("The attachment is still downloadable.")
+        saved = client.item(report_id)
+    except ReportError as error:
+        raise ReportError(
+            "Permanent deletion was accepted but could not be verified. Do not repeat blindly; inspect the report and attachment.",
+            report_id=report_id, attachment_id=attachment_id, delete_accepted=True,
+        ) from error
+    return {**client.summary(saved), "attachment_id": attachment_id,
+            "permanently_deleted": True,
+            "affected_work_items": destroyed.get("affectedWorkItems", []),
+            "note": "The uploaded file was permanently deleted. Existing HTML and historical references no longer display it."}

@@ -58,6 +58,24 @@ class FakeAdo:
                 )
                 return self.response({"url": f"https://dev.azure.com/org/Project/_apis/wit/attachments/{attachment_id}?fileName=image.png"})
             attachment_id = path.rsplit("/", 1)[-1]
+            if attachment_id not in self.blobs:
+                raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, io.BytesIO())
+            if method == "DELETE":
+                del self.blobs[attachment_id]
+                affected = []
+                for item in self.items.values():
+                    relations = item["relations"]
+                    remaining = [
+                        relation for relation in relations
+                        if relation.get("rel") != "AttachedFile"
+                        or reports._attachment_id(relation["url"]) != attachment_id
+                    ]
+                    if len(remaining) != len(relations):
+                        item["relations"] = remaining
+                        item["rev"] += 1
+                        affected.append({"id": item["id"]})
+                return self.response({"attachment": {"id": attachment_id},
+                                      "affectedWorkItems": affected})
             return io.BytesIO(self.blobs[attachment_id][0])
         if method == "POST":
             item_id = self.next_id
@@ -277,11 +295,110 @@ class TestReportTests(unittest.TestCase):
         with self.assertRaisesRegex(reports.ReportError, "not linked"):
             self.call("download_test_report_attachment", report_id=100,
                       attachment_id=str(uuid.uuid4()))
-        deleted = self.call("delete_test_report_attachment", report_id=100,
+        deleted = self.call("unlink_test_report_attachment", report_id=100,
                             expected_revision=3, attachment_id=attachment_id)
         self.assertTrue(deleted["removed_from_report"])
         self.assertEqual(len(self.call("list_test_report_attachments", report_id=100)["attachments"]), 1)
         self.assertIn(attachment_id, self.ado.blobs)
+
+    def test_inline_upload_embeds_without_link_or_revision_change_and_can_be_downloaded(self):
+        uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                             content_base64="dGVzdA==", file_name="image & example.png",
+                             inline_only=True)
+        self.assertEqual(uploaded["revision"], 1)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.ado.calls))
+        saved = self.call("edit_test_evidence", report_id=100, expected_revision=1,
+                          html=uploaded["image_html"])
+        self.assertIn(uploaded["image_html"], saved["html"])
+        self.assertEqual(self.call("list_test_report_attachments", report_id=100)["attachments"], [])
+        downloaded = self.call("download_test_report_attachment", report_id=100,
+                               attachment_id=uploaded["attachment_id"])
+        self.assertEqual(downloaded["content_base64"], "dGVzdA==")
+        self.assertEqual(downloaded["name"], "image & example.png")
+        deleted = self.call("delete_test_report_attachment", report_id=100,
+                            attachment_id=uploaded["attachment_id"], expected_revision=saved["revision"])
+        self.assertTrue(deleted["permanently_deleted"])
+        self.assertNotIn(uploaded["attachment_id"], self.ado.blobs)
+        self.assertIn(uploaded["image_html"], self.ado.items[100]["fields"]["System.Description"])
+
+    def test_inline_upload_concurrent_edit_returns_blob_for_recovery(self):
+        original = self.ado.__call__
+
+        def concurrent_edit(request, timeout):
+            response = original(request, timeout)
+            if request.get_method() == "POST" and "/attachments?" in request.full_url:
+                self.ado.items[100]["rev"] += 1
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=concurrent_edit):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                          content_base64="dGVzdA==", file_name="image.png", inline_only=True)
+        self.assertTrue(caught.exception.details["upload_accepted"])
+        self.assertIn(caught.exception.details["attachment_id"], self.ado.blobs)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+
+    def test_permanent_delete_destroys_blob_and_uses_delete_api_version(self):
+        uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                             content_base64="dGVzdA==", file_name="image.png")
+        deleted = self.call("delete_test_report_attachment", report_id=100, expected_revision=2,
+                            attachment_id=uploaded["attachment_id"])
+        self.assertTrue(deleted["permanently_deleted"])
+        self.assertNotIn(uploaded["attachment_id"], self.ado.blobs)
+        self.assertEqual(self.ado.items[100]["relations"], [])
+        request = next(request for method, _, request in self.ado.calls if method == "DELETE")
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query),
+                         {"api-version": ["7.2-preview.4"]})
+
+    def test_permanent_delete_rejects_stale_unrelated_and_external_images(self):
+        attachment_id = str(uuid.uuid4())
+        self.ado.blobs[attachment_id] = (b"test", "image.png")
+        for revision, markup in (
+            (9, ""),
+            (1, ""),
+            (1, f'<img src="https://external.example/_apis/wit/attachments/{attachment_id}">'),
+            (1, f'<img src="https://dev.azure.com/other/_apis/wit/attachments/{attachment_id}">'),
+        ):
+            self.ado.items[100]["fields"]["System.Description"] = markup
+            with self.subTest(revision=revision, markup=markup), self.assertRaises(reports.ReportError):
+                self.call("delete_test_report_attachment", report_id=100,
+                          expected_revision=revision, attachment_id=attachment_id)
+        self.assertFalse(any(method == "DELETE" for method, _, _ in self.ado.calls))
+        self.assertIn(attachment_id, self.ado.blobs)
+
+    def test_permanent_delete_permission_failure_is_not_reported_as_success(self):
+        uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                             content_base64="dGVzdA==", file_name="image.png")
+        original = self.ado.__call__
+
+        def denied(request, timeout):
+            if request.get_method() == "DELETE":
+                raise urllib.error.HTTPError(request.full_url, 403, "denied", {}, io.BytesIO())
+            return original(request, timeout)
+
+        with patch("urllib.request.urlopen", side_effect=denied):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("delete_test_report_attachment", report_id=100, expected_revision=2,
+                          attachment_id=uploaded["attachment_id"])
+        self.assertEqual(caught.exception.details["http_status"], 403)
+        self.assertIn(uploaded["attachment_id"], self.ado.blobs)
+
+    def test_permanent_delete_verification_failure_reports_accepted_operation(self):
+        uploaded = self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                             content_base64="dGVzdA==", file_name="image.png")
+        original = self.ado.__call__
+
+        def retained_blob(request, timeout):
+            if request.get_method() == "DELETE":
+                return FakeAdo.response({"attachment": {"id": uploaded["attachment_id"]}})
+            return original(request, timeout)
+
+        with patch("urllib.request.urlopen", side_effect=retained_blob):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("delete_test_report_attachment", report_id=100, expected_revision=2,
+                          attachment_id=uploaded["attachment_id"])
+        self.assertTrue(caught.exception.details["delete_accepted"])
 
     def test_partial_upload_failure_reports_existing_blob_without_retry(self):
         self.ado.fail_link = True
@@ -449,7 +566,7 @@ class TestReportTests(unittest.TestCase):
                                 attachment_id=uploaded["attachment_id"],
                             )
                             self.assertEqual(downloaded["content_base64"], "dGVzdA==")
-                            await call("delete_test_report_attachment", report_id=report_id,
+                            await call("unlink_test_report_attachment", report_id=report_id,
                                        attachment_id=uploaded["attachment_id"],
                                        expected_revision=listed["revision"])
                 records = AuditHistory(directory).events(include_history=True)

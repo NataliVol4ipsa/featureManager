@@ -43,7 +43,11 @@ class GitHubBoard(BoardSource):
 
     @staticmethod
     def upload_test_report_attachment(report_id, expected_revision, source_path=None,
-                                      content_base64=None, file_name=None):
+                                      content_base64=None, file_name=None, inline_only=False):
+        raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
+
+    @staticmethod
+    def unlink_test_report_attachment(report_id, attachment_id, expected_revision):
         raise data_sources.SourceUnavailableError(data_sources.unsupported("board"))
 
     @staticmethod

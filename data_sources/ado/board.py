@@ -275,6 +275,7 @@ class AdoBoard(BoardSource):
     list_test_report_attachments = staticmethod(test_reports.list_test_report_attachments)
     download_test_report_attachment = staticmethod(test_reports.download_test_report_attachment)
     upload_test_report_attachment = staticmethod(test_reports.upload_test_report_attachment)
+    unlink_test_report_attachment = staticmethod(test_reports.unlink_test_report_attachment)
     delete_test_report_attachment = staticmethod(test_reports.delete_test_report_attachment)
 
     @staticmethod

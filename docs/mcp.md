@@ -26,8 +26,9 @@ explicitly unsupported.
 | `edit_test_evidence` | `report_id`, `expected_revision`, `html`, optional `mode` | Saved revision and HTML |
 | `list_test_report_attachments` | `report_id` | Revision and attachment metadata |
 | `download_test_report_attachment` | `report_id`, `attachment_id`, optional `destination_path` | Local file path or base64 content |
-| `upload_test_report_attachment` | `report_id`, `expected_revision`, `source_path` OR `content_base64` plus `file_name` | Saved revision, attachment URL, ID, `image_html` |
-| `delete_test_report_attachment` | `report_id`, `attachment_id`, `expected_revision` | Saved revision and removal confirmation |
+| `upload_test_report_attachment` | `report_id`, `expected_revision`, `source_path` OR `content_base64` plus `file_name`, optional `inline_only` | Revision, attachment URL, ID, `image_html`, `inline_only` |
+| `unlink_test_report_attachment` | `report_id`, `attachment_id`, `expected_revision` | Saved revision; removes only the Attachments-tab link |
+| `delete_test_report_attachment` | `report_id`, `attachment_id`, `expected_revision` | Permanent file deletion confirmation, revision, affected work items |
 
 IDs and revisions are positive integers; attachment IDs are UUIDs.
 
@@ -89,14 +90,21 @@ with replace clears it. These tools do not convert Markdown fields to HTML.
 
 To insert an image:
 
-1. Upload the image as an attachment.
-2. Use the returned **new revision** and append its `image_html`, or construct
-   HTML using the returned attachment URL.
+1. Upload the screenshot with `inline_only: true`. This stores the file in ADO
+   **without** an Attachments-tab link, just like a pasted image.
+2. Use the returned `revision` and append its `image_html` with
+   `edit_test_evidence`, or construct HTML using the returned attachment URL.
+   Inline-only upload does not embed the image automatically or change the
+   report revision; appending the evidence does.
+
+Omit `inline_only` (default `false`) for downloadable files such as JSON, or
+when the image should also be listed in the Attachments tab.
 
 `get_test_evidence` returns saved HTML and linked attachment metadata.
-Use attachment IDs to download inline images backed by those attachments.
-Fetching arbitrary external image URLs or extracting images that are not
-linked attachments is outside this integration's scope.
+Use attachment IDs to download linked files or inline ADO images referenced
+in the current evidence, even when they are not in the Attachments tab.
+Only image references under the configured ADO organization are supported;
+arbitrary external URLs are never fetched.
 
 ### Attachment transfers
 
@@ -111,18 +119,30 @@ the MCP client's computer.
 - Download: supply an absolute `destination_path` with an existing parent
   directory. Existing files are **never overwritten**. Omit the path to get
   `content_base64` instead.
-- Transfers are limited to **8 MiB per file**. Only attachments linked to the
-  specified report can be downloaded or removed.
-- Delete removes the report's **AttachedFile relation**, not the underlying
-  organization-wide blob or any HTML referencing it. Remove stale image
-  markup separately if needed.
+- Transfers are limited to **8 MiB per file**.
+- `unlink_test_report_attachment` removes the report's **AttachedFile
+  relation** only. The file remains stored and inline images keep working.
+- **Breaking change:** the former relation-only `delete_test_report_attachment`
+  is now named `unlink_test_report_attachment`. Update existing automation:
+  `delete_test_report_attachment` now **irreversibly destroys the uploaded
+  file**, breaking all references, including other work items and history.
+  It accepts files linked to the report or referenced as inline ADO images
+  in its current evidence; arbitrary/unreferenced IDs are rejected.
+  It does not remove evidence HTML; remove stale markup separately.
+  Permanent deletion uses ADO API `7.2-preview.4`, requires appropriate
+  permanent-deletion permissions and the documented `vso.work_full` scope.
+  See [ADO attachment deletion](https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/attachments/delete?view=azure-devops-rest-7.2).
 
 ## Concurrency, failures and audit
 
 Read first and supply the returned `revision` as `expected_revision` on edits,
 uploads and removals. Each work-item patch tests that revision. Re-read after
 a conflict; never blindly repeat a write. Each successful edit returns the
-new revision for the next operation.
+revision for the next operation. Inline-only uploads leave it unchanged.
+Permanent deletion checks the revision **before** calling ADO, but the
+attachment-delete API does not support an atomic work-item revision guard.
+Do not treat this preflight check as protection against concurrent edits or
+references in other work items.
 
 Writes are re-read for verification. ADO HTML casing/whitespace normalization
 is tolerated; saved content is returned. Unexpected content changes are
@@ -132,6 +152,10 @@ Creation and upload are not idempotent. If the connection fails, an operation
 may already have succeeded. If uploading succeeds but linking fails, the error
 includes the attachment ID and URL: inspect the report rather than uploading
 again. Cancellation does not necessarily stop an in-progress ADO request.
+If an inline-only upload succeeds but evidence has not yet been appended,
+retain its returned ID/URL and embed that existing file rather than uploading
+again. A permanent deletion accepted but not verified is reported explicitly;
+inspect the attachment before retrying.
 
 The audit log stores action, reason, PBI/report IDs, status, response size and
 duration, but not step/evidence bodies, attachment contents or authentication

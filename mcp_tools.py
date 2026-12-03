@@ -74,7 +74,7 @@ _TOOLS = {
     ),
     Action.EDIT_TEST_EVIDENCE: (
         "Append HTML to evidence (default, token-efficient) or explicitly replace it. "
-        "Requires expected_revision. Does not upload images; upload an attachment first, then use its URL/image_html.",
+        "Requires expected_revision. For screenshots, upload with inline_only=true first, then append its image_html.",
         {"report_id": _ID, "expected_revision": _ID, "html": _TEXT,
          "mode": {"enum": ["append", "replace"], "default": "append"}},
         ["report_id", "expected_revision", "html"], False,
@@ -84,24 +84,39 @@ _TOOLS = {
         {"report_id": _ID}, ["report_id"], True,
     ),
     Action.DOWNLOAD_TEST_REPORT_ATTACHMENT: (
-        "Download one linked attachment (including an evidence image), max 8 MiB. "
+        "Download one linked attachment or inline evidence image, max 8 MiB. "
         "Prefer destination_path to save tokens: writes a NEW local file, never overwrites. "
-        "Omit destination_path to receive content_base64. Only attachments linked to this report can be downloaded.",
+        "Omit destination_path to receive content_base64. The file must be linked to this report or referenced by an ADO image in its evidence.",
         {"report_id": _ID, "attachment_id": _ATTACHMENT_ID, "destination_path": _PATH},
         ["report_id", "attachment_id"], False,
     ),
     Action.UPLOAD_TEST_REPORT_ATTACHMENT: (
-        "Upload and link one attachment, max 8 MiB, with expected_revision. "
+        "Upload one attachment, max 8 MiB, with expected_revision. "
+        "Use inline_only=true for screenshots: stores the image without listing it in the Attachments tab; "
+        "then append image_html with edit_test_evidence. Does not embed automatically or change the report revision in inline-only mode. "
+        "Default false also links the file in the Attachments tab (use for downloadable files such as JSON). "
         "Prefer source_path to save tokens, or supply content_base64 plus file_name. "
         "Returns attachment URL and image_html for evidence. If linking fails, reports uploaded attachment ID: do not re-upload blindly.",
         {"report_id": _ID, "expected_revision": _ID, "source_path": _PATH,
          "content_base64": {"type": "string", "maxLength": 11184812},
-         "file_name": {"type": "string", "minLength": 1, "maxLength": 255}},
+         "file_name": {"type": "string", "minLength": 1, "maxLength": 255},
+         "inline_only": {"type": "boolean", "default": False,
+                         "description": "True: upload for inline evidence without an Attachments-tab link. Append returned image_html separately."}},
         ["report_id", "expected_revision"], False,
     ),
+    Action.UNLINK_TEST_REPORT_ATTACHMENT: (
+        "Remove only the attachment's link from the report's Attachments tab using expected_revision. "
+        "Preserves the uploaded ADO file and evidence HTML, so inline images continue working. "
+        "Use delete_test_report_attachment only to permanently destroy the file.",
+        {"report_id": _ID, "attachment_id": _ATTACHMENT_ID, "expected_revision": _ID},
+        ["report_id", "attachment_id", "expected_revision"], False,
+    ),
     Action.DELETE_TEST_REPORT_ATTACHMENT: (
-        "Remove one attachment relation from the report using expected_revision. "
-        "Does NOT erase the ADO blob or edit evidence HTML; existing inline images may still refer to it.",
+        "IRREVERSIBLY delete the uploaded ADO file, not just its Attachments-tab link. "
+        "Breaks every reference to this file, including inline images, other work items and history. "
+        "Requires a linked attachment or inline ADO image in this report and expected_revision as a preflight check; "
+        "ADO's delete API cannot atomically guard the report revision. Does not remove evidence HTML. "
+        "Requires permanent-deletion permissions. Use unlink_test_report_attachment to hide a link without destroying the file.",
         {"report_id": _ID, "attachment_id": _ATTACHMENT_ID, "expected_revision": _ID},
         ["report_id", "attachment_id", "expected_revision"], False,
     ),
@@ -136,6 +151,7 @@ def tool_definitions():
             annotations=types.ToolAnnotations(
                 readOnlyHint=read_only,
                 destructiveHint=action in (Action.EDIT_TEST_STEPS, Action.EDIT_TEST_EVIDENCE,
+                                          Action.UNLINK_TEST_REPORT_ATTACHMENT,
                                           Action.DELETE_TEST_REPORT_ATTACHMENT),
                 idempotentHint=read_only, openWorldHint=True,
             ),

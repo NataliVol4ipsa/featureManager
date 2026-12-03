@@ -49,7 +49,12 @@ class BoardSource(ABC):
     @staticmethod
     @abstractmethod
     def upload_test_report_attachment(report_id, expected_revision, source_path=None,
-                                      content_base64=None, file_name=None):
+                                      content_base64=None, file_name=None, inline_only=False):
+        raise NotImplementedError
+
+    @staticmethod
+    @abstractmethod
+    def unlink_test_report_attachment(report_id, attachment_id, expected_revision):
         raise NotImplementedError
 
     @staticmethod
