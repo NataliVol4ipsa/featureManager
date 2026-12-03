@@ -450,14 +450,20 @@ def upload_test_report_attachment(report_id, expected_revision, source_path=None
             "Upload was accepted but returned no valid attachment URL. Inspect the report before retrying.",
             upload_accepted=True,
         ) from error
-    url = f"{client.base}/attachments/{attachment_id}"
+    url = (
+        f"{client.base}/attachments/{attachment_id}"
+        f"?fileName={urllib.parse.quote(file_name, safe='')}"
+    )
     try:
         saved = client.patch(item, expected_revision, [{
             "op": "add", "path": "/relations/-",
             "value": {"rel": "AttachedFile", "url": url,
-                      "attributes": {"comment": "Uploaded through Feature Manager MCP"}},
+                      "attributes": {"name": file_name,
+                                     "comment": "Uploaded through Feature Manager MCP"}},
         }])
-        client.attachment(saved, attachment_id)
+        linked = client.attachment(saved, attachment_id)
+        if linked["name"] != file_name:
+            raise ReportError("The attachment was linked but its filename was not saved.")
     except ReportError as error:
         raise ReportError(
             "Attachment uploaded, but linking or verification failed. Do not upload again; inspect the report.",

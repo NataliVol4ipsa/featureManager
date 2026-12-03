@@ -107,6 +107,7 @@ the MCP client's computer.
 - Upload: supply an absolute `source_path`; `file_name` optionally overrides
   the name. Alternatively supply `content_base64` and a plain `file_name`.
   Do not supply both sources.
+  The filename is preserved in the attachment link and verified after saving.
 - Download: supply an absolute `destination_path` with an existing parent
   directory. Existing files are **never overwritten**. Omit the path to get
   `content_base64` instead.

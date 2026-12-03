@@ -89,8 +89,13 @@ class FakeAdo:
                     relation = copy.deepcopy(operation["value"])
                     if relation["rel"] == "AttachedFile":
                         attachment_id = reports._attachment_id(relation["url"])
-                        content, name = self.blobs[attachment_id]
-                        relation.setdefault("attributes", {}).update(name=name, resourceSize=len(content))
+                        content, _ = self.blobs[attachment_id]
+                        linked_name = urllib.parse.parse_qs(
+                            urllib.parse.urlsplit(relation["url"]).query,
+                        ).get("fileName", [None])[0]
+                        attributes = relation.setdefault("attributes", {})
+                        attributes.setdefault("name", linked_name)
+                        attributes["resourceSize"] = len(content)
                     item["relations"].append(relation)
                     if relation["rel"] == reports.TESTS:
                         parent_id = int(relation["url"].rsplit("/", 1)[-1])
@@ -246,6 +251,12 @@ class TestReportTests(unittest.TestCase):
         listed = self.call("list_test_report_attachments", report_id=100)
         self.assertEqual(listed["attachments"][0]["attachment_id"], attachment_id)
         self.assertEqual(listed["attachments"][0]["name"], "image & example.png")
+        relation = self.ado.items[100]["relations"][0]
+        self.assertEqual(relation["attributes"]["name"], "image & example.png")
+        self.assertEqual(
+            urllib.parse.parse_qs(urllib.parse.urlsplit(relation["url"]).query)["fileName"],
+            ["image & example.png"],
+        )
         self.assertNotIn("_relation_index", listed["attachments"][0])
         downloaded = self.call("download_test_report_attachment", report_id=100,
                                attachment_id=attachment_id)
@@ -281,6 +292,28 @@ class TestReportTests(unittest.TestCase):
         self.assertIn(caught.exception.details["attachment_id"], self.ado.blobs)
         self.assertEqual(len(self.ado.blobs), 1)
         self.assertEqual(self.ado.items[100]["relations"], [])
+
+    def test_upload_reports_partial_failure_if_filename_is_not_persisted(self):
+        original = self.ado.__call__
+
+        def drop_name(request, timeout):
+            response = original(request, timeout)
+            if request.get_method() == "GET" and "/workitems/100?" in request.full_url:
+                body = json.load(response)
+                response.close()
+                for relation in body.get("relations", []):
+                    if relation.get("rel") == "AttachedFile":
+                        relation["attributes"]["name"] = None
+                return FakeAdo.response(body)
+            return response
+
+        with patch("urllib.request.urlopen", side_effect=drop_name):
+            with self.assertRaises(reports.ReportError) as caught:
+                self.call("upload_test_report_attachment", report_id=100, expected_revision=1,
+                          content_base64="dGVzdA==", file_name="image.png")
+        self.assertTrue(caught.exception.details["upload_accepted"])
+        self.assertEqual(len(self.ado.blobs), 1)
+        self.assertEqual(len(self.ado.items[100]["relations"]), 1)
 
     def test_attachment_validation_before_upload_and_stale_guard(self):
         for kwargs in (
